@@ -398,7 +398,8 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
-from serve.structured import StructuredOutputError, prepare_format, format_schema, validated_json, extract_json  # noqa: E402
+from serve.grammar_dialect import dialect_for_service  # noqa: E402
+from serve.structured import StructuredOutputError, build_grammar_spec, format_schema, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -945,6 +946,7 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.can_grammar = False         # the engine takes grammar_* keys (READY <ctx> ... grammar)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -1032,6 +1034,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_grammar = "grammar" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1192,6 +1195,10 @@ class StrataEngine:
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
+        if "_gchk_mu" not in self.__dict__:
+            self._gchk_mu = threading.Lock()
+            self._gchk_seq = 0
+        self._gchk_waiters: dict[str, list] = {}
         self.wlock = threading.Lock()                   # stdin writes from several request threads
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
@@ -1207,6 +1214,8 @@ class StrataEngine:
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
+        gchk_mu = getattr(self, "_gchk_mu", None)
+        gchk_waiters = getattr(self, "_gchk_waiters", None)
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
         for line in proc.stdout:
@@ -1243,6 +1252,18 @@ class StrataEngine:
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
                 continue
+            if line.startswith("GCHK "):
+                parts = line.rstrip("\r\n").split(" ", 3)
+                rid = parts[1] if len(parts) >= 2 else ""
+                ok = len(parts) >= 3 and parts[2] == "OK"
+                msg = parts[3] if len(parts) >= 4 else ("" if ok else "invalid grammar")
+                if gchk_mu is not None and gchk_waiters is not None:
+                    with gchk_mu:
+                        waiter = gchk_waiters.get(rid)
+                        if waiter is not None:
+                            waiter[1] = ("ok" if ok else "err", msg)
+                            waiter[0].set()
+                continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     b = int(line.split()[1])
@@ -1267,6 +1288,12 @@ class StrataEngine:
         lines.put(None)
         for q in slot_q:
             q.put(None)
+        if gchk_mu is not None and gchk_waiters is not None:
+            with gchk_mu:
+                for waiter in gchk_waiters.values():
+                    if waiter[1] is None:
+                        waiter[1] = ("died", "engine exited")
+                    waiter[0].set()
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), else RAM."""
@@ -1582,7 +1609,7 @@ class StrataEngine:
                 keys += " predict=" + ",".join(str(t) for t in predict)
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads, one key each, in prompt order
                 keys += " image=" + nemochonk_kind.encode_path(p)
-            return keys
+            return keys + StrataEngine._grammar_keys(sampling)
         if ling32:
             # Ling-3.2-Air (serve/ling32_kind.py): the GEN keys it takes are temperature, top_p, top_k and seed; anything else is `ERR unsupported key` (a request that asks for min_p
             # or a penalty is refused with a 400 before this: ling32_kind.refuse)
@@ -1601,7 +1628,7 @@ class StrataEngine:
                 keys += f" seed={seed}"
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads (serve/ling32_kind.py), one key each, in prompt order
                 keys += " image=" + ling32_kind.encode_path(p)
-            return keys
+            return keys + StrataEngine._grammar_keys(sampling)
         keys = ""
         raw = sampling.get("_hy4_flash_raw")
         if raw is not None:
@@ -1656,7 +1683,7 @@ class StrataEngine:
                         keys += f" pin={pn}"
                 if sampling.get(KEEP_CKPT_KEY) is True:     # (the server sets it, only for an engine that says ckpt_key=1)
                     keys += " ckpt=0"
-            return keys
+            return keys + StrataEngine._grammar_keys(sampling)
         # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
         tune = sampling.get("strata_tune")
         if isinstance(tune, dict):
@@ -1719,7 +1746,62 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
-        return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+        return keys + StrataEngine._grammar_keys(sampling) + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+
+    @staticmethod
+    def _grammar_keys(sampling: dict) -> str:
+        """Serialize `_strata_grammar` key/value parameters when attached by capability gating."""
+        gram = sampling.get("_strata_grammar")
+        if not isinstance(gram, dict):
+            return ""
+        out = ""
+        for gk in ("grammar_mode", "grammar_schema", "grammar_tag", "grammar_after", "grammar_from"):
+            gv = gram.get(gk)
+            if gv is not None and gv != "":
+                out += f" {gk}={gv}"
+        return out
+
+    def check_grammar(self, sampling: dict, cancel: threading.Event | None = None, timeout: float | None = None) -> None:
+        """Validate/warm-compile `_strata_grammar` on the engine before HTTP SSE headers are sent."""
+        if not getattr(self, "can_grammar", False):
+            return
+        gkeys = StrataEngine._grammar_keys(sampling).strip()
+        if not gkeys:
+            return
+        if not hasattr(self, "_gchk_mu"):
+            self._gchk_mu = threading.Lock()
+            self._gchk_seq = 0
+            self._gchk_waiters = {}
+        proc = getattr(self, "proc", None)
+        gchk_mu = self._gchk_mu
+        gchk_waiters = self._gchk_waiters
+        ev = threading.Event()
+        waiter: list = [ev, None]
+        with gchk_mu:
+            self._gchk_seq += 1
+            rid = f"g{self._gchk_seq}"
+            gchk_waiters[rid] = waiter
+        try:
+            self._send(f"CHECK_GRAMMAR {rid} {gkeys}")
+            deadline = (time.monotonic() + timeout) if timeout is not None else None
+            while not ev.wait(0.1):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone("client disconnected")
+                if getattr(self, "ended", False) or getattr(self, "proc", None) is not proc:
+                    raise EngineDied("engine exited while validating grammar")
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("timed out validating grammar")
+            res = waiter[1]
+            if res is None:
+                raise EngineDied("engine exited while validating grammar")
+            status, msg = res
+            if status == "died":
+                raise EngineDied("engine exited while validating grammar")
+            if status != "ok":
+                raise ValueError(f"grammar: {msg or 'invalid grammar'}")
+        finally:
+            with gchk_mu:
+                gchk_waiters.pop(rid, None)
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -2361,13 +2443,18 @@ class StrataEngine:
             pending.append(t)
         prompt, left = list(ids), int(max_new)
 
+        orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
         def leg_keys() -> str:
             """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
             once </think> is in `out` the hold is over and no key goes."""
+            gk = ""
+            if isinstance(sampling, dict):
+                g = sampling.get("_strata_grammar")
+                if isinstance(g, dict) and g and len(prompt) > orig_len and "grammar_from" not in g:
+                    gk = f" grammar_from={orig_len}"
             if isinstance(hold, tuple) and len(hold) == 2 and hold[0] > 0 and hold[1] >= 0 and hold[1] not in out:
-                return keys0 + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
-            return keys0
-        orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
+                return keys0 + gk + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
+            return keys0 + gk
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
@@ -2463,6 +2550,8 @@ class StrataEngine:
                         yield t
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                    if self._done_finish() == "grammar_error":
+                        raise StructuredOutputError("grammar decoding failed at runtime")
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         yielded_legs.append(self.last)
                         slot, reserved = reserved, None     # gave way: the read goes on in that slot (below)
@@ -2690,6 +2779,9 @@ class StrataEngine:
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                        if f[3:4] == ["grammar_error"]:
+                            self.slot_held[slot] = []
+                            raise StructuredOutputError("grammar decoding failed at runtime")
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.batch_eos_ids)):
@@ -3066,6 +3158,8 @@ class StrataEngine:
                     done = True
                     if self.last.get("finish") == "nonfinite":   # #879
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                    if self.last.get("finish") == "grammar_error":
+                        raise StructuredOutputError("grammar decoding failed at runtime")
                     self._raise_if_closed_under(self.last.get("finish"), cancel)
                     return
                 elif line.startswith("ERR"):
@@ -3977,6 +4071,138 @@ def loop_think_id_args(cfg: dict, exe: str | None, tok) -> list[str]:
     return out
 
 
+def tokenizer_dir_args(cfg: dict, exe: str | None) -> list[str]:
+    """Pass `--tokenizer-dir <dir>` when the engine binary supports it and vocab.json exists."""
+    raw_args = [str(x) for x in (cfg.get("args") or [])] + [str(x) for x in (cfg.get("user_args") or [])]
+    if "--tokenizer-dir" in raw_args:
+        return []
+    tdir = cfg.get("_tokenizer_dir") or cfg.get("tokenizer")
+    if not tdir or not (Path(str(tdir)) / "vocab.json").exists() or not exe:
+        return []
+    try:
+        with open(engine_binary(exe, cfg), "rb") as f:
+            if b"--tokenizer-dir" not in f.read():
+                return []
+    except OSError:
+        return []
+    return ["--tokenizer-dir", str(tdir)]
+
+
+def _grammar_enabled(svc) -> bool:
+    return getattr(svc.engine, "can_grammar", False) is True and os.environ.get("STRATA_GRAMMAR", "1") != "0"
+
+
+def _grammar_inject_prompt(req: dict, use_grammar: bool) -> bool:
+    if not use_grammar:
+        return True
+    v = req.get("strata_grammar_prompt_inject")
+    return v if isinstance(v, bool) else (os.environ.get("STRATA_GRAMMAR_PROMPT_INJECT") == "1")
+
+
+def _build_service_grammar(
+    svc,
+    raw_format,
+    tools,
+    tool_choice,
+    *,
+    thinking: bool = True,
+    parallel_tool_calls: bool = True,
+) -> dict | None:
+    dialect_obj = dialect_for_service(svc)
+    tok = getattr(svc, "tok", None)
+    think_end_id = dialect_obj.reasoning_after_token(
+        tok,
+        thinking=thinking,
+        think_end=getattr(svc, "think_end", None),
+    )
+    return build_grammar_spec(
+        raw_format,
+        tools,
+        tool_choice_of(tool_choice),
+        dialect=dialect_obj,
+        tok=tok,
+        think_end_id=think_end_id,
+        tool_strict=os.environ.get("STRATA_GRAMMAR_TOOL_STRICT"),
+        parallel_tool_calls=parallel_tool_calls,
+    )
+
+
+def _precheck_format_before_load(svc, req: dict, raw_format, tools, *, responses: bool = False):
+    """Validate structured response_format before calling svc.load(), deferring only root-object checks on unloaded engines."""
+    if raw_format is None:
+        return
+    may_load_grammar = (
+        os.environ.get("STRATA_GRAMMAR", "1") != "0"
+        and callable(getattr(svc.engine, "alive", None))
+        and not svc.engine.alive()
+    )
+    allow_any_root = _grammar_enabled(svc) or may_load_grammar
+    try:
+        _, validator = prepare_format(
+            raw_format,
+            [],
+            with_tools=bool(tools),
+            allow_any_root=allow_any_root,
+            inject_prompt=False,
+        )
+    except ValueError as e:
+        if responses:
+            raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+        raise
+    if not responses and validator is not None and req.get("strata_mcp"):
+        raise ValueError("structured response_format with MCP is not supported")
+
+
+def _uses_native_json_schema(svc) -> bool:
+    return bool(getattr(svc, "nemochonk", False) and getattr(getattr(svc, "template", None), "native_json_schema", False))
+
+
+def _prepare_format_for_request(svc, req: dict, raw_format, messages, tools, force, *, responses: bool = False):
+    use_grammar = _grammar_enabled(svc)
+    if use_grammar and tools and not dialect_for_service(svc).supports_tools:
+        use_grammar = False
+    inject_prompt = False if _uses_native_json_schema(svc) else _grammar_inject_prompt(req, use_grammar)
+    try:
+        messages, validator = prepare_format(
+            raw_format,
+            messages,
+            with_tools=bool(tools),
+            allow_any_root=use_grammar,
+            inject_prompt=inject_prompt,
+        )
+    except ValueError as e:
+        if responses:
+            raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+        raise
+    if use_grammar and tools and tool_choice_of(req.get("tool_choice"))[0] in ("required", "named"):
+        if validator is not None or dialect_for_service(svc).supports_tools:
+            force = None
+    return messages, validator, use_grammar, force
+
+
+def _attach_request_grammar(svc, req: dict, raw_format, tools, *, thinking: bool, use_grammar: bool,
+                            responses: bool = False) -> dict:
+    if not use_grammar:
+        return req
+    try:
+        parallel = req.get("parallel_tool_calls") is not False
+        grammar_spec = _build_service_grammar(
+            svc,
+            raw_format,
+            tools,
+            req.get("tool_choice"),
+            thinking=thinking,
+            parallel_tool_calls=parallel,
+        )
+    except ValueError as e:
+        if responses:
+            raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+        raise
+    if grammar_spec is not None:
+        return {**req, "_strata_grammar": grammar_spec}
+    return req
+
+
 def apply_ready_timeout(cfg: dict) -> None:
     """The config's "engine_ready_s": how long a start may take before READY (default ENGINE_READY_S, 900).  A model of 300+ GB read
     from a slow disk needs more.  ValueError for anything but a number > 0."""
@@ -4831,7 +5057,7 @@ class Service:
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + inkling_kind.literal_tags(tokenizer))
         self.family = None                            # the model family: set_family() below (None: the Qwen form)
         self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
-        self.think_end = THINK_END
+        self.think_end = nemochonk_dialect.THINK_END if self.nemochonk else THINK_END
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -6817,6 +7043,7 @@ class Service:
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     prompt, thought, wraps = ids, 0, 0  # thought: the reasoning tokens so far (the budget's count); wraps: the wrap-ups done
+                    orig_prompt_len = len(ids)
                     # the engine stops at the budget itself (HOLD_KEY), when it can and </think> is one token: a --batch engine
                     # only when its slots say they hold too (READY holdb)
                     hold_end = None
@@ -6829,6 +7056,13 @@ class Service:
                     for ev in opening:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
+                    grammar_from_pos = orig_prompt_len
+                    grammar_drop_after = False
+                    def _update_grammar_continuation(new_prompt_len: int, *, closed_thinking: bool = False) -> None:
+                        nonlocal grammar_from_pos, grammar_drop_after
+                        grammar_from_pos = max(0, new_prompt_len)
+                        if closed_thinking:
+                            grammar_drop_after = True
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
@@ -6845,6 +7079,15 @@ class Service:
                             # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next
                             # (STRATA_INKLING_PROMPT_CKPT=0: no pass saves one: for an exactness A/B against an engine that has none)
                             pass_sampling = {**(pass_sampling or {}), KEEP_CKPT_KEY: True}
+                        gram = (pass_sampling or {}).get("_strata_grammar")
+                        if isinstance(gram, dict) and gram:
+                            g2 = dict(gram)
+                            if grammar_drop_after:
+                                g2.pop("grammar_after", None)
+                            if len(prompt) > grammar_from_pos and "grammar_from" not in g2:
+                                g2["grammar_from"] = grammar_from_pos
+                            if g2 != gram:
+                                pass_sampling = {**(pass_sampling or {}), "_strata_grammar": g2}
                         pass_n += 1
                         if emb and self.inkling:
                             self.engine.picture_allow_s = float(getattr(self.embeddings, "inkling_allow", 0.0) or 0.0)   # #7043 (read once by generate)
@@ -7002,6 +7245,13 @@ class Service:
                                              for k in ("temperature", "presence_penalty")):
                                 sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
                             prompt = recover_prompt
+                            _update_grammar_continuation(
+                                len(prompt),
+                                closed_thinking=(
+                                    parser.state not in ("reasoning", "rcall")
+                                    and not getattr(parser, "reasoning_now", False)
+                                ),
+                            )
                             with self.status_lock:
                                 st["reasoning_recoveries"] = recovery_count
                             if trace is not None:
@@ -7032,6 +7282,7 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                _update_grammar_continuation(len(prompt), closed_thinking=True)
                                 finish = "length"
                                 continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
@@ -7054,6 +7305,7 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                _update_grammar_continuation(len(prompt), closed_thinking=True)
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
@@ -7108,6 +7360,8 @@ class Service:
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                     prompt = prompt + seg + extra
+                                    forced_len = len(self.tok.encode(forced_text, parse_special=True)) if forced_text else 0
+                                    _update_grammar_continuation(len(prompt) - forced_len, closed_thinking=True)
                                     parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
@@ -7165,6 +7419,10 @@ class Service:
                             finish = "stop"
                             break
                         prompt = prompt + seg + extra
+                        _update_grammar_continuation(
+                            len(prompt),
+                            closed_thinking=bool(opens or (wrap and (not self.inkling or opener or not budget))),
+                        )
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
@@ -9027,13 +9285,12 @@ def make_handler(svc: Service):
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
-            native_format = bool(getattr(svc, "nemochonk", False) and getattr(svc.template, "native_json_schema", False))     # NemoChonk: the schema goes into [MODEL_SETTINGS], no directive in the prompt
-            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools), inject_prompt=not native_format)
-            if validator is not None and native_format:
-                kw = {**kw, "json_schema": format_schema(req.get("response_format"))}
-            if validator is not None and req.get("strata_mcp"):
-                raise ValueError("structured response_format with MCP is not supported")
+            _precheck_format_before_load(svc, req, req.get("response_format"), tools)
             svc.load()
+            messages, validator, use_grammar, force = _prepare_format_for_request(
+                svc, req, req.get("response_format"), messages, tools, force)
+            if validator is not None and _uses_native_json_schema(svc):
+                kw = {**kw, "json_schema": format_schema(req.get("response_format"))}
             limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
             limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
             max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
@@ -9080,11 +9337,15 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            req = _attach_request_grammar(svc, req, req.get("response_format"), tools, thinking=thinking,
+                                          use_grammar=use_grammar)
+            if req.get("_strata_grammar") is not None and hasattr(svc.engine, "check_grammar"):
+                svc.engine.check_grammar(req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
-            if validator is not None:
+            if validator is not None and not use_grammar:
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
@@ -9190,11 +9451,13 @@ def make_handler(svc: Service):
             def check(text, finish):
                 return validated_json(text, validator, finish)
 
+            run_source = svc.run(ids, thinking, tools, max_new, req, cancel, force)
+
             def events():
                 yield from asm.start()
                 done = None
                 quiet = time.monotonic()                     # #7132: the last time a byte went out
-                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
+                for kind, x in run_source:
                     if kind == "ping":
                         quiet = time.monotonic()
                         yield None
@@ -9220,22 +9483,10 @@ def make_handler(svc: Service):
             if not req.get("stream"):
                 try:
                     result = responses_api.collect(items)
-                except StructuredOutputError as e:
-                    return self._json(502, responses_error_body(str(e), "server_error",
-                                                                code="structured_output_failed"))
-                except QueueWaitExpired as e:
-                    return self._json(429, responses_error_body(str(e), "server_error",
-                                                                code="queue_wait_timeout"), retry_after=1)
-                except ServerStopping as e:                  # as a request refused while draining
-                    return self._json(503, responses_error_body(str(e), "server_error", code="server_draining"),
-                                      retry_after=1)
-                except EngineDied as e:
-                    return self._json(503, responses_error_body(died_note(e), "server_error",
-                                                                code="server_error"))
-                except EngineNonFinite as e:                 # #879, twice: not the request's fault
-                    return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
-                except ValueError as e:                      # the engine's ERR line
-                    return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
+                except Exception as e:
+                    if not self._responses_handle_error(e):
+                        raise
+                    return
                 return self._json(200, result)
             self._sse()
             last = time.monotonic()
@@ -9279,6 +9530,31 @@ def make_handler(svc: Service):
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._responses_failed(asm, self._stream_crashed(), "server_error", send)
 
+        def _responses_handle_error(self, e) -> bool:
+            if isinstance(e, StructuredOutputError):
+                self._json(502, responses_error_body(str(e), "server_error", code="structured_output_failed"))
+            elif isinstance(e, QueueWaitExpired):
+                self._json(429, responses_error_body(str(e), "server_error", code="queue_wait_timeout"), retry_after=1)
+            elif isinstance(e, ServerStopping):
+                self._json(503, responses_error_body(str(e), "server_error", code="server_draining"), retry_after=1)
+            elif isinstance(e, ModelBusy):
+                self._json(409, responses_error_body(str(e), "server_error", code="model_busy"))
+            elif isinstance(e, (GpuBusy, EngineStarting, EngineStuck, EngineDied)):
+                ra = getattr(e, "retry_after", None)
+                self._json(503, responses_error_body(died_note(e) if isinstance(e, EngineDied) else str(e),
+                                                     "server_error", code="server_error"),
+                           headers={"Retry-After": int(ra)} if ra else None)
+            elif isinstance(e, EngineNonFinite):
+                self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
+            elif isinstance(e, ValueError):
+                if str(e).startswith("grammar:"):
+                    self._json(400, responses_error_body(str(e)))
+                else:
+                    self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
+            else:
+                return False
+            return True
+
         def _responses_failed(self, asm, message, code, send):
             e = asm.failed(message, code)
             self._note(error=e["response"]["error"])
@@ -9299,13 +9575,7 @@ def make_handler(svc: Service):
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
-            native_format = bool(getattr(svc, "nemochonk", False) and getattr(svc.template, "native_json_schema", False))
-            try:
-                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools), inject_prompt=not native_format)
-            except ValueError as e:
-                raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
-            if validator is not None and native_format:
-                kw = {**kw, "json_schema": format_schema(responses_api.text_format(req))}
+            _precheck_format_before_load(svc, req, responses_api.text_format(req), tools, responses=True)
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
             if set(skipped) - noted:
                 print(f"[strata] /v1/responses: left out the hosted tools {', '.join(sorted(set(skipped) - noted))} "
@@ -9330,6 +9600,10 @@ def make_handler(svc: Service):
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             svc.load()
+            messages, validator, use_grammar, force = _prepare_format_for_request(
+                svc, req, responses_api.text_format(req), messages, tools, force, responses=True)
+            if validator is not None and _uses_native_json_schema(svc):
+                kw = {**kw, "json_schema": format_schema(responses_api.text_format(req))}
             try:
                 svc.validate_loop_request(req)
             except ValueError as e:
@@ -9363,9 +9637,16 @@ def make_handler(svc: Service):
             if tools is not None and found:
                 tools = tools + [t for t in found if t["name"] not in names]
                 names = {**found_names, **names}
+            req = _attach_request_grammar(svc, req, responses_api.text_format(req), tools, thinking=thinking,
+                                          use_grammar=use_grammar, responses=True)
+            if req.get("_strata_grammar") is not None and hasattr(svc.engine, "check_grammar"):
+                try:
+                    svc.engine.check_grammar(req, cancel=cancel)
+                except ValueError as e:
+                    raise ResponsesError(str(e), "text.format") from None
             include = req.get("include") if isinstance(req.get("include"), list) else []
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
-                                          "reasoning.encrypted_content" in include, validator is not None)
+                                          "reasoning.encrypted_content" in include, False if use_grammar else (validator is not None))
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req, force
 
@@ -9657,7 +9938,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
     normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
     fb = cfg.get("split_fallback")
-    extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok)]
+    extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok), *tokenizer_dir_args(cfg, exe)]
     try:
         return StrataEngine(exe, engine_args(cfg, exe) + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
                             retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
@@ -9688,7 +9969,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     env2 = child_env(cfg2, offline=offline)
     configure_batch_telemetry_env(env2, cfg2, batch_telemetry)
     effort2 = effort_end_args(cfg2, exe2, tok)
-    extra2 = [*(effort2 or []), *loop_think_id_args(cfg2, exe2, tok)]
+    extra2 = [*(effort2 or []), *loop_think_id_args(cfg2, exe2, tok), *tokenizer_dir_args(cfg2, exe2)]
     engine = StrataEngine(exe2, engine_args(cfg2, exe2) + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
                           retry_args=mtp_retry_args(cfg2, exe2, extra2 or None), retry_vram_args=nodraft_retry_args(cfg2, exe2, extra2 or None),
                           inkling=inkling_kind.is_inkling(cfg2))
@@ -10296,13 +10577,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             tpath = alt
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
+    if isinstance(cfg, dict) and (tpath / "vocab.json").exists():
+        cfg.setdefault("_tokenizer_dir", str(tpath))
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
         vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
         tokens = [None] * len(vocab)
         for t, i in vocab.items():
             tokens[i] = t
-        merges = [m for m in (tpath / "merges.txt").read_text(encoding="utf-8").split("\n") if m]       # (a blank line is no merge)
+        merges = [m for m in (tpath / "merges.txt").read_text(encoding="utf-8").splitlines() if m and not m.startswith("#version")]
         types = json.loads((tpath / "token_type.json").read_text())
         try:                                            # the pack's pre-tokenizer name and special ids
             tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
@@ -10426,7 +10709,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 split_mod.check_cfg(cfg, split)
         except split_mod.SplitConfigError as e:
             raise SystemExit(f"[strata] config {e}")
-        extra_args = [*(effort_end or []), *loop_think]
+        extra_args = [*(effort_end or []), *loop_think, *tokenizer_dir_args(cfg, exe)]
         if groups:
             engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline)
         elif split:

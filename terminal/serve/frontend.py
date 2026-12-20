@@ -836,8 +836,15 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)
-    tools = [t.get("function", t) if t.get("type") == "function" else t
-             for t in _tool_list(req.get("tools"), "function")] or None
+    def _openai_tool(t: dict) -> dict:
+        if t.get("type") != "function":
+            return t
+        fn = t.get("function", t)
+        if isinstance(fn, dict) and t.get("strict") is True and fn.get("strict") is not True:
+            return {**fn, "strict": True}
+        return fn
+
+    tools = [_openai_tool(t) for t in _tool_list(req.get("tools"), "function")] or None
     kwargs = {}
     # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
@@ -2084,6 +2091,9 @@ class OutputParser:
         self.stray_think = 0         # ... and the strays of that kind dropped from the answer
         self.refused = 0             # declared calls kept as reasoning text (quoted, or the turn was cut)
         self.fence, self.line, self.ticks = "", "", 0
+        self._quote_open = False
+        self._quote_open_prev = False
+        self._quote_esc = False
         self._prev_blank = self._indented = False   # #4703: the line before was blank / this is inside an indented (4-space) code block
         # recover (on in the server since 0.2.8, off for a bare OutputParser; the config's "tool_call_recovery": false turns it off): a declared tool's call written next to the template's
         # form is the call - `<parameter=NAME>` as the opener, JSON inside <tool_call>, a bare <function=NAME> at the
@@ -2256,9 +2266,25 @@ class OutputParser:
         self._line_parts = [text] if text else []
         self._line_blocks = None
 
+    @staticmethod
+    def _advance_quote(quote_open: bool, quote_open_prev: bool, quote_esc: bool, text: str) -> tuple[bool, bool, bool]:
+        for ch in text:
+            quote_open_prev = quote_open
+            if quote_esc:
+                quote_esc = False
+            elif ch == "\\":
+                quote_esc = True
+            elif ch == '"':
+                quote_open = not quote_open
+        return quote_open, quote_open_prev, quote_esc
+
     def _track(self, text: str) -> str:
         """Follow the reasoning text that has gone out: the open code fence, the current line and the inline-code
         parity of the paragraph.  Returns the text."""
+        if text:
+            self._quote_open, self._quote_open_prev, self._quote_esc = self._advance_quote(
+                self._quote_open, self._quote_open_prev, self._quote_esc, text
+            )
         # Most token fragments stay on the current line. Fence and line
         # bookkeeping happens only when a newline completes that line.
         if "\n" not in text:
@@ -2346,13 +2372,16 @@ class OutputParser:
         return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
 
     def _snap(self) -> tuple:
-        return (self.fence, self.line, self.ticks, self._prev_blank, self._indented)
+        return (self.fence, self.line, self.ticks, self._prev_blank, self._indented,
+                self._quote_open, self._quote_open_prev, self._quote_esc)
 
     def _restore(self, snap: tuple) -> None:
-        self.fence, self.line, self.ticks, self._prev_blank, self._indented = snap
+        (self.fence, self.line, self.ticks, self._prev_blank, self._indented,
+         self._quote_open, self._quote_open_prev, self._quote_esc) = snap
 
     def _reset_track(self) -> None:
         self.fence, self.line, self.ticks = "", "", 0
+        self._quote_open = self._quote_open_prev = self._quote_esc = False
         self._prev_blank = self._indented = False
 
     def _in_code(self) -> bool:
@@ -2406,6 +2435,17 @@ class OutputParser:
         # (Two lanes fixed #5605; the merge keeps both rules: the pair rule of the app lane, then the closing-quote rule of FIX-ENG.)
         if not after:
             return None
+        if before == '"':
+            # Track cumulative unescaped double-quote parity across line flushes & chunk boundaries.
+            # When i == 0, `before` was already passed through `_track()`, so seed from `_quote_open_prev`.
+            if i == 0:
+                quote_open = self._quote_open_prev
+            else:
+                quote_open, _, _ = self._advance_quote(
+                    self._quote_open, self._quote_open_prev, self._quote_esc, self.buf[:i - 1]
+                )
+            if quote_open:
+                return False
         if after[0] == before:                       # "</think>" / `</think>`: the tag inside a pair of quotes
             return True
         prev = head[-2:-1]

@@ -45,6 +45,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/kqp_cuda.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/kernels/bitmask.hpp"
 #if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -72,6 +73,22 @@
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
 namespace {
+
+struct BitmaskScope {
+    strata::core::Verifier* v = nullptr;
+    void* metal = nullptr;
+    explicit BitmaskScope(strata::core::Verifier* ver, void* m = nullptr) : v(ver), metal(m) {}
+    void disarm() {
+        v = nullptr;
+        metal = nullptr;
+    }
+    ~BitmaskScope() {
+#if defined(STRATA_GPU_METAL)
+        if (metal != nullptr) strata::metal_engine::window_set_bitmask(metal, nullptr, 0, 0, nullptr, 0);
+#endif
+        if (v != nullptr) v->clear_window_bitmask();
+    }
+};
 // REVIEW-NV M3: the #8211 batch-window widths (grouped GDN recurrences of any width up to kVerifyMaxT slot runs, attention rows up to
 // kAttnRowsMax = 16 in one launch) only on a CUDA card of the strata/core/nv8211.hpp table; HIP (gfx1100 / gfx1151 set
 // STRATA_BATCH_GDN_GROUPS / STRATA_BATCH_ATTN_ROWS by default), Metal and SYCL keep the 0.1.75.1 limits (8 rows; the commit groups one-row
@@ -167,6 +184,11 @@ bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, 
 bool window_commit(void* w, int n_keep, std::string& err);
 bool window_copy_logits(void* w, int t, float* host);
 void window_set_sampling(void* w, const strata::kernels::SamplerParams* sp, const int32_t* hist, int hist_len);
+void window_set_bitmask(void* w, const uint32_t* host_masks, int n_masks, int n_words,
+                        const int32_t* row_mask_idx, int n_rows);
+void window_apply_bitmask(void* w, const uint32_t* host_masks, int n_masks, int n_words,
+                          const int32_t* row_mask_idx, int n_rows);
+bool window_premask_nf(void* w, uint32_t* out_mask);
 const float* window_logits(void* w, int t);   // row t of the last window's head logits, null past its rows (#879)
 bool window_sample_slot_row(void* w, int row, const strata::kernels::SamplerParams& sp, const int32_t* hist, int hist_len, int32_t* tok, std::string& err);
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err);
@@ -951,6 +973,12 @@ Verifier::~Verifier() {
     if (tap_ev_) cudaEventDestroy(tap_ev_);
     if (tap_cs_) cudaStreamDestroy(tap_cs_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
+    if (bitmask_dev_) cudaFree(bitmask_dev_);
+#if !defined(STRATA_GPU_METAL)
+    if (bitmask_host_) cudaFreeHost(bitmask_host_);
+    if (row_mask_idx_host_pinned_) cudaFreeHost(row_mask_idx_host_pinned_);
+#endif
+    if (row_mask_idx_dev_) cudaFree(row_mask_idx_dev_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
     if (slot_hist_h_) cudaFreeHost(slot_hist_h_);
@@ -1206,6 +1234,115 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     logit_bias_host_ = bias;
     sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
     return true;
+}
+
+bool Verifier::set_window_bitmask(const uint32_t* host_masks, int n_masks, int n_words,
+                                  const int32_t* row_mask_idx, int n_rows, std::string& err) {
+    bitmask_active_ = false;
+    row_mask_idx_host_.clear();
+    if (next_ && !next_->set_window_bitmask(host_masks, n_masks, n_words, row_mask_idx, n_rows, err)) return false;
+    if (g_ != nullptr && le_ >= 0 && le_ < g_->n_layers) return true;
+#if defined(STRATA_GPU_METAL)
+    bitmask_metal_n_masks_ = 0;
+    bitmask_metal_ridx_.clear();
+    if (n_masks <= 0 || n_rows <= 0 || n_words <= 0 || host_masks == nullptr || row_mask_idx == nullptr) {
+        return true;
+    }
+    const size_t need_words = (size_t) n_masks * (size_t) n_words;
+    bitmask_metal_masks_.assign(host_masks, host_masks + need_words);
+    bitmask_metal_ridx_.assign(row_mask_idx, row_mask_idx + n_rows);
+    row_mask_idx_host_.assign(row_mask_idx, row_mask_idx + n_rows);
+    bitmask_metal_n_masks_ = n_masks;
+    bitmask_n_words_ = n_words;
+    bitmask_active_ = true;
+    return true;
+#else
+    if (n_masks <= 0 || n_rows <= 0 || n_words <= 0 || host_masks == nullptr || row_mask_idx == nullptr) {
+        return true;
+    }
+    const OnDevice on_device(device_);
+    const size_t need_words = (size_t) n_masks * (size_t) n_words;
+    if (bitmask_host_words_ < need_words) {
+        if (bitmask_host_) cudaFreeHost(bitmask_host_);
+        bitmask_host_ = nullptr;
+        bitmask_host_words_ = 0;
+        if (cudaMallocHost((void**) &bitmask_host_, need_words * sizeof(uint32_t)) != cudaSuccess) {
+            err = "cannot allocate pinned host bitmask buffer";
+            return false;
+        }
+        bitmask_host_words_ = need_words;
+    }
+    if (row_mask_idx_host_cap_ < n_rows) {
+        if (row_mask_idx_host_pinned_) cudaFreeHost(row_mask_idx_host_pinned_);
+        row_mask_idx_host_pinned_ = nullptr;
+        row_mask_idx_host_cap_ = 0;
+        if (cudaMallocHost((void**) &row_mask_idx_host_pinned_, (size_t) n_rows * sizeof(int32_t)) != cudaSuccess) {
+            err = "cannot allocate pinned host row_mask_idx buffer";
+            return false;
+        }
+        row_mask_idx_host_cap_ = n_rows;
+    }
+    if (bitmask_dev_words_ < need_words) {
+        if (bitmask_dev_) cudaFree(bitmask_dev_);
+        bitmask_dev_ = nullptr;
+        bitmask_dev_words_ = 0;
+        if (cudaMalloc((void**) &bitmask_dev_, need_words * sizeof(uint32_t)) != cudaSuccess) {
+            err = "cannot allocate device bitmask buffer";
+            return false;
+        }
+        bitmask_dev_words_ = need_words;
+    }
+    if (row_mask_idx_cap_ < n_rows) {
+        if (row_mask_idx_dev_) cudaFree(row_mask_idx_dev_);
+        row_mask_idx_dev_ = nullptr;
+        row_mask_idx_cap_ = 0;
+        if (cudaMalloc((void**) &row_mask_idx_dev_, (size_t) n_rows * sizeof(int32_t)) != cudaSuccess) {
+            err = "cannot allocate device row_mask_idx buffer";
+            return false;
+        }
+        row_mask_idx_cap_ = n_rows;
+    }
+    std::memcpy(bitmask_host_, host_masks, need_words * sizeof(uint32_t));
+    std::memcpy(row_mask_idx_host_pinned_, row_mask_idx, (size_t) n_rows * sizeof(int32_t));
+    if (cudaMemcpyAsync(bitmask_dev_, bitmask_host_, need_words * sizeof(uint32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+        cudaMemcpyAsync(row_mask_idx_dev_, row_mask_idx_host_pinned_, (size_t) n_rows * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        err = "cannot upload window bitmask";
+        return false;
+    }
+    row_mask_idx_host_.assign(row_mask_idx, row_mask_idx + n_rows);
+    bitmask_n_words_ = n_words;
+    bitmask_n_masks_ = n_masks;
+    bitmask_n_rows_ = n_rows;
+    bitmask_active_ = true;
+    return true;
+#endif
+}
+
+bool Verifier::apply_window_bitmask(int n_rows, std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) n_rows; (void) err;
+    return true;
+#else
+    if (!bitmask_active_) return true;
+    const int safe_rows = bitmask_n_rows_ > 0 ? std::min(n_rows, bitmask_n_rows_) : n_rows;
+    if (safe_rows <= 0 || bitmask_n_masks_ <= 0) return true;
+    return strata::kernels::apply_token_bitmask_inplace(
+        head_logits_, bitmask_dev_, row_mask_idx_dev_, safe_rows, (int) n_vocab_, bitmask_n_words_, bitmask_n_masks_, cs_, &err);
+#endif
+}
+
+void Verifier::clear_window_bitmask() {
+    if (!bitmask_active_ && !next_) return;
+    if (next_) next_->clear_window_bitmask();
+    if (!bitmask_active_) return;
+    bitmask_active_ = false;
+    bitmask_n_masks_ = 0;
+    bitmask_n_rows_ = 0;
+    row_mask_idx_host_.clear();
+#if defined(STRATA_GPU_METAL)
+    bitmask_metal_n_masks_ = 0;
+    bitmask_metal_ridx_.clear();
+#endif
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
@@ -5642,17 +5779,27 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         err = "verify: proposal requires sampled head"; return false;
     }
 #if defined(STRATA_GPU_METAL)
+    BitmaskScope bitmask_guard{this, metal_};
     if (measure) { err = "verify: proposal unsupported on Metal"; return false; }
     (void) pool;
     (void) user;
-    {   // a sampled, penalised or biased request: the head rows are sampled on the GPU (metal/kernels/sample.metal), Philox(seed, pos0 + t) as the CUDA head
+    {   // a sampled, penalised, biased or bitmask-constrained request: head rows are sampled on the GPU (metal/kernels/sample.metal), Philox(seed, pos0 + t) as the CUDA head
         const bool sampled_m = !sampling_.greedy && sampling_.temperature > 0.0f;
-        if (head_sampling_ && (sampled_m || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+        const bool masked_m = bitmask_active_ && bitmask_metal_n_masks_ > 0 && !bitmask_metal_ridx_.empty();
+        if (head_sampling_ && (sampled_m || hist_d_ != nullptr || sampling_.logit_bias != nullptr || masked_m)) {
             strata::kernels::SamplerParams sp_m = sampling_;
+            sp_m.greedy = !sampled_m;
             sp_m.counter = (uint64_t) pos0;
             strata::metal_engine::window_set_sampling(metal_, &sp_m, hist_d_, hist_len_);
         } else {
             strata::metal_engine::window_set_sampling(metal_, nullptr, nullptr, 0);
+        }
+        if (head_sampling_ && masked_m) {
+            strata::metal_engine::window_set_bitmask(
+                metal_, bitmask_metal_masks_.data(), bitmask_metal_n_masks_, bitmask_n_words_,
+                bitmask_metal_ridx_.data(), std::min(T, (int) bitmask_metal_ridx_.size()));
+        } else {
+            strata::metal_engine::window_set_bitmask(metal_, nullptr, 0, 0, nullptr, 0);
         }
     }
     if (!strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err)) return false;
@@ -5663,13 +5810,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // honours the guard switch; the fold adds the scan's rows after it.
     last_pos0_ = pos0;   // (before note_nonfinite: its position of a flagged row is last_pos0_ + row, as on CUDA)
     note_nonfinite(T, nullptr);
-    const uint32_t nf_scan = nan_guard_on() && last_stage() ? metal_scan_rows(metal_, T, n_vocab_) : 0u;
+    uint32_t nf_scan = 0u;
+    if (nan_guard_on() && last_stage()) {
+        if (!strata::metal_engine::window_premask_nf(metal_, &nf_scan)) {
+            nf_scan = metal_scan_rows(metal_, T, n_vocab_);
+        }
+    }
     metal_fold_nf(nf_mask_, nf_scan, T, nullptr, pos0, nf_mask_, nf_row_, nf_pos_);
     progress_at("decode");   // (as the CUDA / HIP path's end of run(): a finished window is progress for the serve watchdog)
     progress_beat();
     return true;
 #endif
     using namespace strata::kernels;
+    BitmaskScope bitmask_guard{this};
     const OnDevice on_device(device_);
     last_batch_ = false;
     split_logits_materialized_ = false;
@@ -6157,10 +6310,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return true;
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || bitmask_active_)) {
         ensure_full_logits(T, false);
         ensure_head_logits(T, false);
+        if (!apply_window_bitmask(T, err)) return false;
         SamplerParams sp = sampling_;
+        sp.greedy = !sampled;
         sp.counter = (uint64_t) pos0;
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
         bool judged = false;
@@ -6266,6 +6421,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             cyc_entered_ = true;
         }
 #endif
+        bitmask_guard.disarm();
         return run(T, tokens, pos0, pool, user, out, err);
     }
 #ifdef STRATA_WITH_LOOP
@@ -7788,6 +7944,7 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
                              void* user, int32_t* out, std::string& err) {
 #if defined(STRATA_GPU_METAL)
+    BitmaskScope bitmask_guard{this};
     // each row runs in its slot's state and commits there (a one-token window); nothing is left for commit_slots
     if (S < 1 || S > (int) strata::kernels::kVerifyMaxT) { err = "verify: batch window size out of range"; return false; }
     (void) pool; (void) user;
@@ -7795,8 +7952,18 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     last_t_ = S;
     for (int t = 0; t < S; ++t) { last_rows_[t] = rows[t]; last_tokens_[t] = tokens[t]; last_pos_b_[t] = pos[t]; }
     last_batch_ = true;
-    // a slot with its own sampling, penalties or logit bias (set_slot_sampling / set_slot_history / set_slot_logit_bias): its row is drawn again from the
-    // window's logits with Philox(seed, position), as a solo window draws it; a plain greedy slot keeps the window's argmax token
+    // #879 on batch slots (Metal): scan raw unmasked logits BEFORE apply_bitmask() writes -INFINITY,
+    // so grammar masks cannot trigger false non-finite stops.
+    note_nonfinite(S, last_pos_b_);
+    const uint32_t nf_scan = nan_guard_on() && last_stage() ? metal_scan_rows(metal_, S, n_vocab_) : 0u;
+    metal_fold_nf(nf_mask_, nf_scan, S, last_pos_b_, 0, nf_mask_, nf_row_, nf_pos_);
+    if (bitmask_active_ && bitmask_metal_n_masks_ > 0 && !bitmask_metal_ridx_.empty()) {
+        strata::metal_engine::window_apply_bitmask(
+            metal_, bitmask_metal_masks_.data(), bitmask_metal_n_masks_, bitmask_n_words_,
+            bitmask_metal_ridx_.data(), std::min(S, (int) bitmask_metal_ridx_.size()));
+    }
+    // a slot with its own sampling, penalties, logit bias or grammar bitmask: its row is drawn again from the
+    // window's logits with Philox(seed, position), as a solo window draws it; a plain greedy unmasked slot keeps the window's argmax token
     {
         std::vector<int32_t> hrows;
         for (int t = 0; t < S; ++t) {
@@ -7809,11 +7976,6 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             if (!strata::metal_engine::window_sample_slot_row(metal_, t, sp, hist, hlen, &out[t], err)) return false;
         }
     }
-    // #879 on batch slots (Metal): the CUDA path records the row check after the run; the scan here is the same
-    // fact, and nonfinite_in(t) is what the batch serve loop already consults per row.
-    note_nonfinite(S, last_pos_b_);
-    const uint32_t nf_scan = nan_guard_on() && last_stage() ? metal_scan_rows(metal_, S, n_vocab_) : 0u;
-    metal_fold_nf(nf_mask_, nf_scan, S, last_pos_b_, 0, nf_mask_, nf_row_, nf_pos_);
     // the serve watchdog (issue #29): a finished batch window is progress, as in the CUDA / HIP path below.  Without it a Metal --batch
     // decode with no admission for 60 s was ended as "no progress" (both slots mid-decode at 53 tok/s)
     progress_at("decode");
@@ -7821,6 +7983,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     return true;
 #endif
     using namespace strata::kernels;
+    BitmaskScope bitmask_guard{this};
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
@@ -8115,9 +8278,10 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     sp = slot_sp_[(size_t) last_rows_[t]];
     const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
     const bool bias = sp.logit_bias != nullptr;
+    const bool has_mask = bitmask_active_ && t < (int) row_mask_idx_host_.size() && row_mask_idx_host_[(size_t) t] >= 0;
     hist = nullptr;
     hlen = 0;
-    if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias) return 0;   // a plain greedy slot keeps the window's argmax token untouched
+    if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias && !has_mask) return 0;   // a plain greedy slot keeps the window's argmax token untouched
     sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
     if (!pen) { sp.penalty_last_n = 0; return 1; }
     std::vector<const int32_t*> tails(slots_.size(), nullptr);
@@ -8146,6 +8310,7 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
 }
 
 bool Verifier::sample_rows(int S, std::string& err) {
+    BitmaskScope bitmask_guard{this};
 #if defined(STRATA_GPU_METAL)
     (void) S;
     err = "verify batch: sample_rows is the CUDA / HIP path";
@@ -8164,6 +8329,9 @@ bool Verifier::sample_rows(int S, std::string& err) {
             if (r == 0) continue;
             ensure_full_logits(S, false);
             ensure_head_logits(S, false);
+            if (bitmask_active_ && !any) {
+                if (!apply_window_bitmask(S, err)) return false;
+            }
             strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
             any = true;
         }
@@ -8180,7 +8348,8 @@ bool Verifier::sample_rows(int S, std::string& err) {
     for (int t = 0; t < S; ++t) {
         auto sp = slot_sp_[(size_t) last_rows_[t]];
         const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
-        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !sp.logit_bias) continue;
+        const bool has_mask = bitmask_active_ && t < (int) row_mask_idx_host_.size() && row_mask_idx_host_[(size_t) t] >= 0;
+        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !sp.logit_bias && !has_mask) continue;
         sp.counter = (uint64_t) last_pos_b_[t];
         if (!pen) sp.penalty_last_n = 0;
         else max_hlen = std::max(max_hlen, std::min(sp.penalty_last_n, kSlotHistMax));
@@ -8233,6 +8402,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
     }
     ensure_full_logits(S, false);
     ensure_head_logits(S, false);
+    if (!apply_window_bitmask(S, err)) return false;
     std::vector<SamplerSlotRow> sampled;
     sampled.reserve(draws.size());
     for (const auto& row : draws) {
@@ -8641,6 +8811,7 @@ bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_
 }
 
 bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
+    BitmaskScope bitmask_guard{this};
     const OnDevice on_device(device_);
     if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
@@ -8693,6 +8864,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
     fl_active_ = true;
     fl_since_ms_ = fl_flush_ms_ = fl_launch_ms_ = now_ms();
+    bitmask_guard.disarm();
     return true;
 }
 
@@ -8836,19 +9008,25 @@ bool Verifier::done(std::string& err) {
 
 bool Verifier::pl_finish(int32_t* out, std::string& err) {
     using namespace strata::kernels;
+    BitmaskScope bitmask_guard{this};
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     fl_active_ = false;
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
-    if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
+    if (le_ < g.n_layers) {
+        bitmask_guard.disarm();
+        return true;   // an earlier stage: the hand-off is written; final stage owns clearing bitmask
+    }
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || bitmask_active_)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
         ensure_head_logits(T, false);
+        if (!apply_window_bitmask(T, err)) return false;
         SamplerParams sp = sampling_;
+        sp.greedy = !sampled;
         sp.counter = (uint64_t) last_pos0_;
         sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {

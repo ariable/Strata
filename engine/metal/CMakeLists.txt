@@ -15,6 +15,7 @@ set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "the oldest macOS the binari
 project(strata_metal LANGUAGES C CXX OBJCXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/strata_symbols.cmake)   # -DSTRATA_KEEP_SYMBOLS=ON: host debug information, same machine code
 include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name> (default flash_next, no flag added)
+include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/strata_grammar.cmake)    # GPU-agnostic grammar constraint library (optional XGrammar)
 # the Metal engine has its own looped window (src/engine/loop.inc, #7776 and the dual-coda file): the CUDA / HIP loop code of the q4_lite shape
 # (STRATA_WITH_LOOP) is not compiled here
 set(STRATA_WITH_LOOP_BUILD OFF)
@@ -254,7 +255,7 @@ elseif(NOT STRATA_WINDOW_MAX_T STREQUAL "8")
   message(FATAL_ERROR "STRATA_WINDOW_MAX_T must be 8, 16, 32, or 64 (got '${STRATA_WINDOW_MAX_T}')")
 endif()
 target_compile_options(strata_metal_host PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
-target_link_libraries(strata_metal_host PUBLIC strata_gpu_metal)
+target_link_libraries(strata_metal_host PUBLIC strata_gpu_metal strata_grammar)
 if(TARGET ggml-base)   # the ggml-cpu pool (STRATA_OWN_CPU_QUANT=OFF) or a test build: ggml's headers and libraries, as before
   target_include_directories(strata_metal_host PUBLIC ${_strata_ggml_root}/ggml/include ${_strata_ggml_root}/ggml/src ${_strata_ggml_root}/ggml/src/ggml-cpu)
   target_link_libraries(strata_metal_host PUBLIC ggml-cpu ggml-base)

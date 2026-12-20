@@ -372,7 +372,10 @@ def _declare(tool, param, tools, names, namespace=None, ns_description=""):
             description += f"\n\nThe input must follow this {fmt.get('syntax', '')} grammar:\n{fmt['definition']}"
         params = {"type": "object", "properties": {"input": {"type": "string", "description": "the raw input"}},
                   "required": ["input"]}
-    tools.append({"name": flat, "description": description, "parameters": params})
+    decl = {"name": flat, "description": description, "parameters": params}
+    if tool.get("strict") is True:
+        decl["strict"] = True
+    tools.append(decl)
     names[flat] = (namespace, name, kind)
 
 

@@ -191,6 +191,10 @@ public:
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+    // Per-window grammar token bitmask (host_masks: [n_masks, n_words], row_mask_idx: [n_rows], <0 skips row).
+    bool set_window_bitmask(const uint32_t* host_masks, int n_masks, int n_words,
+                            const int32_t* row_mask_idx, int n_rows, std::string& err);
+    void clear_window_bitmask();
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -689,6 +693,7 @@ private:
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
     std::vector<uint32_t> batch_ple_rows_;  ///< deferred single-stage batch gather, owned until its graph reaches layer 1
     bool batch_ple_pending_ = false;
+    bool apply_window_bitmask(int n_rows, std::string& err);
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
     bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err,
                      bool allow_ple_overlap = false);
@@ -710,6 +715,24 @@ private:
 #endif
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
+    uint32_t* bitmask_dev_ = nullptr;
+    size_t bitmask_dev_words_ = 0;
+    uint32_t* bitmask_host_ = nullptr;
+    size_t bitmask_host_words_ = 0;
+    int32_t* row_mask_idx_dev_ = nullptr;
+    int row_mask_idx_cap_ = 0;
+    int32_t* row_mask_idx_host_pinned_ = nullptr;
+    int row_mask_idx_host_cap_ = 0;
+    std::vector<int32_t> row_mask_idx_host_;
+    int bitmask_n_words_ = 0;
+    int bitmask_n_masks_ = 0;
+    int bitmask_n_rows_ = 0;
+    bool bitmask_active_ = false;
+#if defined(STRATA_GPU_METAL)
+    std::vector<uint32_t> bitmask_metal_masks_;
+    std::vector<int32_t> bitmask_metal_ridx_;
+    int bitmask_metal_n_masks_ = 0;
+#endif
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows

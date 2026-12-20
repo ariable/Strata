@@ -126,6 +126,7 @@
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/gated_proposal.hpp"
+#include "strata/grammar/constrained.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
@@ -1459,6 +1460,7 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    std::string tokenizer_dir;             ///< --tokenizer-dir DIR: vocab.json + token_type.json for XGrammar constrained decoding
 #ifdef STRATA_WITH_LOOP
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
@@ -1654,6 +1656,9 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+#if defined(STRATA_HAVE_XGRAMMAR)
+                 "  --tokenizer-dir DIR  tokenizer folder (vocab.json) for --serve grammar-constrained decoding\n"
+#endif
 #ifdef STRATA_WITH_LOOP
                  "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
                  "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; supports 2..8; 2..3 for the Qwen4 dual-coda file)\n"
@@ -4461,6 +4466,9 @@ int main(int argc, char** argv) {
         else if (a == "--coupled-draft") o.coupled_draft = true;
         else if (a == "--no-coupled-draft") o.coupled_draft = false;
         else if (a == "--spec-long-ctx") o.spec_long_ctx = std::max<int64_t>(0, std::atoll(next("--spec-long-ctx")));   // (in this first chain: the second one is at MSVC's C1061 limit)
+#if defined(STRATA_HAVE_XGRAMMAR)
+        else if (a == "--tokenizer-dir") o.tokenizer_dir = next("--tokenizer-dir");
+#endif
         else parsed = false;
         // The chain continues here in a second statement: one chain of 120+ `else if` passed MSVC's limit of 128
         // nested blocks (C1061).  The order of the tests and what each does are unchanged.
@@ -19711,7 +19719,25 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        const bool grammar_env_on = [] {
+            const char* e = std::getenv("STRATA_GRAMMAR");
+            return e == nullptr || e[0] != '0';
+        }();
+        const bool grammar_spec_on = [] {
+            const char* e = std::getenv("STRATA_GRAMMAR_SPEC");
+            return e == nullptr || e[0] != '0';
+        }();
+        strata::grammar::GrammarEngine grammar_eng;
+        if (grammar_env_on && !o.tokenizer_dir.empty()) {
+            std::string gerr;
+            if (!grammar_eng.init(o.tokenizer_dir, (int) g.n_vocab, o.eos_ids, gerr)) {
+                std::fprintf(stderr, "strata serve: grammar disabled (%s)\n", gerr.c_str());
+            }
+        }
+        const bool grammar_piped_groups = o.batch > 0 && o.batch_groups > 1 && !stages.empty();
+        const bool grammar_ready_serve = grammar_eng.ready() && !grammar_piped_groups;
+        std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context,
+                    grammar_ready_serve ? " grammar" : "");   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold); "grammar": XGrammar constrained decoding
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -20133,6 +20159,7 @@ int main(int argc, char** argv) {
             int64_t produced = 0, max_new = 0;
             int64_t drafts_off = 0, drafts_acc = 0;   ///< --batch-mtp: the proposals its windows checked / kept since the admission (BDONE's drafts=, #5890)
             strata::core::SlotHold hold;   ///< GEN / BGEN hold=N:ID (the server's thinking budget): the slot ends with BDONE "hold" after N emitted tokens unless ID came first
+            std::unique_ptr<strata::grammar::RequestGrammar> grammar;   ///< XGrammar constrained decoding state for this slot
             Clock::time_point t0;
             // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
             // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
@@ -21077,6 +21104,8 @@ int main(int argc, char** argv) {
             sl.pen_n = 0;
             sl.pad_ready = true;
         };
+        std::vector<uint32_t> batch_masks;
+        std::vector<int32_t> batch_row_idx;
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -21294,6 +21323,144 @@ int main(int argc, char** argv) {
                 return e;
             };
             const int kqp_spec_budget = kqp_snap_extra(nact_all);
+            batch_masks.clear();
+            batch_row_idx.assign(strata::kernels::kVerifyMaxT, -1);
+            static std::vector<std::array<int32_t, strata::kernels::kVerifyMaxT>> slot_gram_ridx(strata::kernels::kVerifyMaxT);
+            int batch_n_masks = 0;
+            const int g_n_words = grammar_eng.n_words();
+            std::vector<int> shared_kv_pending_release;
+            auto end_batch_slot = [&](int b, const char* reason, bool keep_cached, bool reset_grammar_rollback, bool do_pad_or_shrink, bool release_pending) {
+                BSlot& q = bs[(size_t) b];
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - q.t0).count();
+                if (std::strcmp(reason, "nonfinite") == 0) {
+                    std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) q.produced, ms);
+                } else {
+                    std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) q.produced, reason, ms,
+                                strata::program::bdone_drafts_text(q.drafts_off, q.drafts_acc).c_str());
+                }
+                std::fflush(stdout);
+                q.active = false;
+                q.draft_ready = false;
+                q.n_drafts = 0;
+                q.partial = false;
+                q.commit_pending = false;
+                q.shared_kv_release_pending = false;
+                q.cached = keep_cached;
+                if (keep_cached) {
+                    q.cached_tick = ++slot_cache_clock;
+                } else {
+                    if (ckpt_pool.on())
+                        for (ConvCheckpoint& c : q.checks) ckpt_pool.give(std::move(c));
+                    q.checks.clear();
+                }
+                if (do_pad_or_shrink) {
+                    if (bucket_graph && batch_on()) {
+                        prepare_finished_pad(b);
+                    } else {
+                        if (slot_kv_elastic && !keep_cached && !in_prompt_read) shrink_slot_kv(b, slot_kv_init);
+                        else prepare_finished_pad(b);
+                        if (slot_gdn_elastic && !keep_cached && !in_prompt_read) shrink_slot_gdn(b);
+                    }
+                } else if (!keep_cached && !in_prompt_read) {
+                    if (slot_kv_elastic) shrink_slot_kv(b, slot_kv_init);
+                    if (slot_gdn_elastic) shrink_slot_gdn(b);
+                }
+                if (!q.cached) {
+                    if (release_pending) shared_kv_pending_release.push_back(b);
+                    else release_slot_shared_kv(b);
+                }
+                if (q.grammar) {
+                    if (reset_grammar_rollback) q.grammar->rollback_window();
+                    q.grammar.reset();
+                }
+#if defined(STRATA_HAVE_DFLASH2)
+                if (batch_df2) df2_release_lease(b);
+#endif
+            };
+            struct BatchGramGuard {
+                std::vector<BSlot>& slots;
+                const int* active_slots;
+                int n = 0;
+                bool armed = true;
+                ~BatchGramGuard() {
+                    if (!armed) return;
+                    for (int k = 0; k < n; ++k) {
+                        if (slots[(size_t) active_slots[k]].grammar) {
+                            slots[(size_t) active_slots[k]].grammar->rollback_window();
+                        }
+                    }
+                }
+            } batch_gram_guard{bs, active, 0, true};
+            enum class AdmitSlotRes { Ok, CapFull, GrammarErr, FatalErr };
+            auto admit_slot = [&](int b, int extra, bool check_cap) -> AdmitSlotRes {
+                BSlot& q = bs[(size_t) b];
+                if (q.grammar && !grammar_spec_on) {
+                    extra = 0;
+                    if (batch_df2 && b < (int) (sizeof df2_extra / sizeof df2_extra[0])) df2_extra[b] = 0;
+                    if (metal_spec_batch && b < (int) (sizeof metal_extra / sizeof metal_extra[0])) metal_extra[b] = 0;
+                    if (b < 64) used_sfx[b] = false;
+                }
+                const bool allow_trunc = batch_df2 || !batch_mtp || kqp_ring_batch_mtp;
+                if (check_cap) {
+                    if (S + 1 > win_cap) return AdmitSlotRes::CapFull;
+                    if (S + 1 + extra > win_cap) {
+                        if (!allow_trunc) return AdmitSlotRes::CapFull;
+                        extra = win_cap - S - 1;
+                    }
+                }
+                if (extra && batch_mtp && !kqp_ring_batch_mtp && !q.draft_ready && !batch_df2) {
+                    err = "batch MTP: a live slot has no draft";
+                    return AdmitSlotRes::FatalErr;
+                }
+                slot_gram_ridx[(size_t) A].fill(-1);
+                if (q.grammar && !q.rd_on) {
+                    const bool skip_mtp_spec = batch_mtp && !batch_df2 && !grammar_spec_on;
+                    int T_slot = skip_mtp_spec ? 1 : (1 + extra);
+                    int32_t swin[strata::kernels::kVerifyMaxT] = {};
+                    swin[0] = q.x;
+                    if (!skip_mtp_spec) {
+                        for (int j = 0; j < extra; ++j) swin[1 + j] = q.draft[(size_t) j];
+                    }
+                    const size_t mask_off = batch_masks.size();
+                    if (g_n_words > 0) batch_masks.resize(mask_off + (size_t) T_slot * (size_t) g_n_words);
+                    int local_n = 0;
+                    std::string gerr;
+                    if (!q.grammar->prepare_window(
+                            swin, T_slot, /*merged=*/false, allow_trunc,
+                            g_n_words > 0 ? batch_masks.data() + mask_off : nullptr,
+                            local_n, slot_gram_ridx[(size_t) A].data(), gerr)) {
+                        batch_masks.resize(mask_off);
+                        std::fprintf(stderr, "strata batch: grammar error in slot %d: %s\n", b, gerr.c_str());
+                        end_batch_slot(b, "grammar_error", /*keep_cached=*/false, /*reset_grammar_rollback=*/false,
+                                       /*do_pad_or_shrink=*/false, /*release_pending=*/false);
+                        return AdmitSlotRes::GrammarErr;
+                    }
+                    extra = T_slot - 1;
+                    if (batch_df2 && b < (int) (sizeof df2_extra / sizeof df2_extra[0])) df2_extra[b] = extra;
+                    for (int j = 0; j < T_slot; ++j) {
+                        if (slot_gram_ridx[(size_t) A][(size_t) j] >= 0) {
+                            slot_gram_ridx[(size_t) A][(size_t) j] += batch_n_masks;
+                        }
+                    }
+                    batch_n_masks += local_n;
+                    if (g_n_words > 0) batch_masks.resize((size_t) batch_n_masks * (size_t) g_n_words);
+                }
+                first[A] = S;
+                nrow[A] = 1 + extra;
+                active[A++] = b;
+                batch_gram_guard.n = A;
+                rows[S] = b;
+                tok[S] = q.x;
+                pos[S] = q.p;
+                ++S;
+                for (int j = 0; j < extra; ++j) {
+                    rows[S] = b;
+                    tok[S] = q.draft[(size_t) j];
+                    pos[S] = q.p + 1 + j;
+                    ++S;
+                }
+                return AdmitSlotRes::Ok;
+            };
 #ifdef STRATA_RTX30_CUDA
             static const bool rtx30_fair_on =
                 strata::core::rtx30_q4_active(primary_device) &&
@@ -21310,9 +21477,13 @@ int main(int argc, char** argv) {
                     if (!q.active) continue;
                     const auto last_tp = (q.rtx30_last_pick > q.t0) ? q.rtx30_last_pick : q.t0;
                     const double last_ms = std::chrono::duration<double, std::milli>(last_tp.time_since_epoch()).count();
-                    const int want = skv_no_drafts ? 0
-                        : batch_df2 ? (b < (size_t) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
+                    int want = skv_no_drafts ? 0
+                        : batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
                         : (batch_mtp && q.draft_ready) ? 1 : 0;
+                    if (q.grammar && !grammar_spec_on) {
+                        want = 0;
+                        if (batch_df2 && b < (int) (sizeof df2_extra / sizeof df2_extra[0])) df2_extra[b] = 0;
+                    }
                     demands.push_back({(int) b, true, last_ms, want});
                 }
                 const auto wplan = strata::core::plan_rtx30_writer_window(
@@ -21320,25 +21491,10 @@ int main(int argc, char** argv) {
                 for (const auto& pk : wplan.picks) {
                     const int b = pk.slot;
                     const int extra = pk.extra_rows;
-                    BSlot& q = bs[(size_t) b];
-                    q.rtx30_last_pick = now_tp;
-                    if (extra && batch_mtp && !q.draft_ready && !batch_df2) {
-                        err = "batch MTP: a live slot has no draft";
-                        return false;
-                    }
-                    first[A] = S;
-                    nrow[A] = 1 + extra;
-                    active[A++] = b;
-                    rows[S] = b;
-                    tok[S] = q.x;
-                    pos[S] = q.p;
-                    ++S;
-                    for (int j = 0; j < extra; ++j) {
-                        rows[S] = b;
-                        tok[S] = q.draft[(size_t) j];
-                        pos[S] = q.p + 1 + j;
-                        ++S;
-                    }
+                    const AdmitSlotRes res = admit_slot(b, extra, /*check_cap=*/true);
+                    if (res == AdmitSlotRes::CapFull) break;
+                    if (res == AdmitSlotRes::FatalErr) return false;
+                    if (res == AdmitSlotRes::Ok) bs[(size_t) b].rtx30_last_pick = now_tp;
                 }
             } else {
 #endif  // STRATA_RTX30_CUDA
@@ -21378,7 +21534,7 @@ int main(int argc, char** argv) {
                 if (!bs[(size_t) b].active) continue;
                 BSlot& q = bs[(size_t) b];
                 int extra = 0;
-                if (skv_no_drafts) {
+                if (skv_no_drafts || (q.grammar && !grammar_spec_on)) {
                     extra = 0;
                 } else if (batch_df2) {
                     extra = b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0;
@@ -21413,24 +21569,9 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (S + 1 + extra > win_cap) break;
-                if (extra && batch_mtp && !kqp_ring_batch_mtp && !q.draft_ready && !batch_df2) {
-                    err = "batch MTP: a live slot has no draft";
-                    return false;
-                }
-                first[A] = S;
-                nrow[A] = 1 + extra;
-                active[A++] = b;
-                rows[S] = b;
-                tok[S] = q.x;
-                pos[S] = q.p;
-                ++S;
-                for (int j = 0; j < extra; ++j) {
-                    rows[S] = b;
-                    tok[S] = q.draft[(size_t) j];
-                    pos[S] = q.p + 1 + j;
-                    ++S;
-                }
+                const AdmitSlotRes res = admit_slot(b, extra, /*check_cap=*/true);
+                if (res == AdmitSlotRes::CapFull) break;
+                if (res == AdmitSlotRes::FatalErr) return false;
             }
             if (!slot_order.empty()) {
                 for (int b : slot_order) ++kqp_wait[(size_t) b];
@@ -21737,6 +21878,10 @@ int main(int argc, char** argv) {
                 if (ckpt_pool.on())
                     for (ConvCheckpoint& c : vsl.checks) ckpt_pool.give(std::move(c));
                 vsl.checks.clear();
+                if (vsl.grammar) {
+                    vsl.grammar->rollback_window();
+                    vsl.grammar.reset();
+                }
                 release_slot_shared_kv(victim);
                 return true;
             };
@@ -21748,9 +21893,21 @@ int main(int argc, char** argv) {
                     goto retry_batch_df2;
                 }
             }
+            for (int a = 0; a < A; ++a) {
+                for (int j = 0; j < nrow[a]; ++j) {
+                    batch_row_idx[(size_t) (first[a] + j)] = slot_gram_ridx[(size_t) a][(size_t) j];
+                }
+            }
+            if (batch_n_masks > 0) {
+                if (!ver.set_window_bitmask(batch_masks.data(), batch_n_masks, g_n_words, batch_row_idx.data(), S, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return false;
+                }
+            }
             const uint64_t batch_caps_before = strata::core::Verifier::graphs_made();
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
+                ver.clear_window_bitmask();
                 if (!drive.d.failed && strata::core::shared_kv_is_pool_oom_error(err) &&
                     cudaPeekAtLastError() == cudaSuccess && skv_retries < (int) bs.size() + 4 &&
                     batch_evict_or_drop_victim(/*force_victim=*/true)) {
@@ -21799,6 +21956,7 @@ int main(int argc, char** argv) {
                 (void) eos;
                 int kp = 1;   // the proposals the target picked, in order: row j + 1 stands when the target's pick after row j is its token and nothing ended
                 while ((batch_mtp || any_multi_row || metal_spec_batch) && kp < nrow[a] && outb[i + kp - 1] == tok[i + kp] && !sl.stop &&
+                       !(sl.grammar && !grammar_spec_on) &&
                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i + kp - 1]) == o.eos_ids.end() &&
                        sl.produced + kp + 1 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p + kp + 2 <= o.max_context)
                     ++kp;
@@ -21818,8 +21976,10 @@ int main(int argc, char** argv) {
             }();
             const bool need_prefix_commit = any_multi_row || metal_spec_batch || (batch_mtp && !kqp_ring_batch_mtp);
             const bool async_commit_active = need_prefix_commit && batch_async_commit;
-            if (!(async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
-                                      : (need_prefix_commit ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
+            if (async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
+                                    : (need_prefix_commit ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
+                batch_gram_guard.armed = false;
+            } else {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
@@ -21880,7 +22040,6 @@ int main(int argc, char** argv) {
             };
             std::vector<PendingSlotMtp> pending_mtp;
             if (try_fused_mtp) pending_mtp.reserve((size_t) A);
-            std::vector<int> shared_kv_pending_release;
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
@@ -21890,16 +22049,19 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
                                  (long long) pos[first[t]]);
-                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                    std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
-                    sl.active = false;
-                    sl.cached = false;
-                    sl.checks.clear();
-                    if (slot_kv_elastic && !in_prompt_read) shrink_slot_kv(b, slot_kv_init);
-                    if (slot_gdn_elastic && !in_prompt_read) shrink_slot_gdn(b);
-                    shared_kv_pending_release.push_back(b);
+                    end_batch_slot(b, "nonfinite", /*keep_cached=*/false, /*reset_grammar_rollback=*/false,
+                                   /*do_pad_or_shrink=*/false, /*release_pending=*/true);
                     nan_flush = true;
                     continue;
+                }
+                if (sl.grammar && !sl.rd_on) {
+                    std::string gerr;
+                    if (!sl.grammar->commit_window(outb + first[t], keep[b] - 1, gerr)) {
+                        std::fprintf(stderr, "strata batch: grammar commit error in slot %d: %s\n", b, gerr.c_str());
+                        end_batch_slot(b, "grammar_error", /*keep_cached=*/false, /*reset_grammar_rollback=*/true,
+                                       /*do_pad_or_shrink=*/false, /*release_pending=*/true);
+                        continue;
+                    }
                 }
                 if (batch_sfx_on && b < 64) {
                     if (used_sfx[b] && nrow[t] > 1) {
@@ -21922,24 +22084,9 @@ int main(int argc, char** argv) {
                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     if (fin != nullptr) {
-                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
-                        sl.active = false;
-                        sl.draft_ready = false;
-                        sl.n_drafts = 0;
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
-                        if (sl.cached) sl.cached_tick = ++slot_cache_clock;
-                        if (bucket_graph && batch_on()) {
-                            prepare_finished_pad(b);
-                        } else {
-                            if (slot_kv_elastic && !sl.cached && !in_prompt_read) shrink_slot_kv(b, slot_kv_init);
-                            else prepare_finished_pad(b);
-                            if (slot_gdn_elastic && !sl.cached && !in_prompt_read) shrink_slot_gdn(b);
-                        }
-                        if (!sl.cached) shared_kv_pending_release.push_back(b);
-#if defined(STRATA_HAVE_DFLASH2)
-                        if (batch_df2) df2_release_lease(b);
-#endif
+                        const bool keep_cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        end_batch_slot(b, fin, keep_cached, /*reset_grammar_rollback=*/false,
+                                       /*do_pad_or_shrink=*/true, /*release_pending=*/true);
                         break;
                     }
                     sl.x = y;
@@ -23627,6 +23774,7 @@ int main(int argc, char** argv) {
                 // a request reads its prompt through every stage: the groups in flight finish first
                 // (STRATA_PIPE_BYIELD_NODRAIN: not for a BYIELD, which is dropped below)
                 if (piped && line.rfind("BSTOP ", 0) != 0 &&
+                    line.rfind("CHECK_GRAMMAR ", 0) != 0 &&
                     !(pipe_byield_nodrain_env() && line.rfind("BYIELD", 0) == 0)) {
                     const int in_flight = (trace || pc.on()) ? (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) {
                                                       return G.inflight; }) : 0;
@@ -23651,6 +23799,50 @@ int main(int argc, char** argv) {
             if (line.rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(line.c_str() + 6);
                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                continue;
+            }
+            if (line.rfind("CHECK_GRAMMAR ", 0) == 0) {
+                const char* p = line.c_str() + 14;
+                while (*p == ' ') ++p;
+                const char* rid_end = p;
+                while (*rid_end != '\0' && *rid_end != ' ') ++rid_end;
+                const std::string rid(p, (size_t) (rid_end - p));
+                if (rid.empty()) {
+                    std::printf("GCHK ? ERR missing request id\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (!grammar_ready_serve) {
+                    std::printf("GCHK %s ERR grammar disabled\n", rid.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                strata::grammar::GrammarKvState chk_kv;
+                const char* q = rid_end;
+                while (*q != '\0') {
+                    while (*q == ' ') ++q;
+                    if (*q == '\0') break;
+                    const char* tok_end = q;
+                    while (*tok_end != '\0' && *tok_end != ' ') ++tok_end;
+                    const std::string kv_tok(q, (size_t) (tok_end - q));
+                    const size_t eq = kv_tok.find('=');
+                    if (eq != std::string::npos) {
+                        strata::grammar::parse_grammar_kv(kv_tok.substr(0, eq), kv_tok.substr(eq + 1), chk_kv);
+                    }
+                    q = tok_end;
+                }
+                strata::grammar::GrammarSpec gspec;
+                std::string gerr;
+                if (!strata::grammar::finalize_grammar_spec(chk_kv, gspec, gerr) ||
+                    !grammar_eng.compile_spec(gspec, gerr)) {
+                    for (char& c : gerr) {
+                        if (c == '\r' || c == '\n') c = ' ';
+                    }
+                    std::printf("GCHK %s ERR %s\n", rid.c_str(), gerr.empty() ? "invalid grammar" : gerr.c_str());
+                } else {
+                    std::printf("GCHK %s OK\n", rid.c_str());
+                }
+                std::fflush(stdout);
                 continue;
             }
             if (line.rfind("BCO ", 0) == 0) {   // BCO <slot> <id,id,...>: kept for the next BGEN
@@ -24099,6 +24291,7 @@ int main(int argc, char** argv) {
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             std::string req_bias_text;
             bool req_bias_present = false;
+            strata::grammar::GrammarKvState req_gram_kv;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
 #ifdef STRATA_WITH_LOOP
             // Looped adapter per-request overrides (absent = engine start-up defaults):
@@ -24208,6 +24401,7 @@ int main(int argc, char** argv) {
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (strata::grammar::parse_grammar_kv(key, tok.substr(eq + 1), req_gram_kv)) {}
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -24253,6 +24447,25 @@ int main(int argc, char** argv) {
                 std::printf("ERR logit_bias: %s\n", bias_error.c_str());
                 continue;
             }
+            std::unique_ptr<strata::grammar::RequestGrammar> req_grammar;
+            if (!req_gram_kv.empty()) {
+                if (!grammar_ready_serve || (piped && bgen_rewritten)) {
+                    std::printf("ERR grammar: grammar is disabled or unsupported in this engine mode\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                strata::grammar::GrammarSpec gspec;
+                std::string gerr;
+                if (!strata::grammar::finalize_grammar_spec(req_gram_kv, gspec, gerr) ||
+                    !(req_grammar = grammar_eng.create_request(gspec, gerr))) {
+                    for (char& c : gerr) {
+                        if (c == '\r' || c == '\n') c = ' ';
+                    }
+                    std::printf("ERR grammar: %s\n", gerr.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             auto request_sampling = [&]() {
                 strata::kernels::SamplerParams s;
@@ -24284,6 +24497,20 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            if (req_grammar && req_gram_kv.replay_from >= 0 && req_gram_kv.replay_from < n) {
+                std::vector<int32_t> rtoks;
+                rtoks.reserve((size_t) (n - req_gram_kv.replay_from));
+                for (int64_t ri = req_gram_kv.replay_from; ri < n; ++ri) rtoks.push_back((int32_t) ids[(size_t) ri]);
+                std::string rerr;
+                if (!req_grammar->replay_tokens(rtoks.data(), (int64_t) rtoks.size(), rerr)) {
+                    for (char& c : rerr) {
+                        if (c == '\r' || c == '\n') c = ' ';
+                    }
+                    std::printf("ERR grammar: %s\n", rerr.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {
@@ -24810,6 +25037,7 @@ int main(int argc, char** argv) {
                     const bool held_cvec = sl.cvec;
                     sl = BSlot{};
                     sl.pad_bias_free = req_bias.empty();
+                    sl.grammar = std::move(req_grammar);
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
@@ -27487,7 +27715,7 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
-            const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
+            const bool gated_proposal = !req_grammar && use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
                                       req_spec_min_p);
@@ -28385,7 +28613,8 @@ int main(int argc, char** argv) {
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
-                                  : mtp.coupled() ? "coupled draft sampling" : nullptr;
+                                  : mtp.coupled() ? "coupled draft sampling"
+                                  : req_grammar != nullptr ? "grammar-constrained decoding" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
                 if (said.insert(pl_serial).second)
@@ -29231,7 +29460,7 @@ int main(int argc, char** argv) {
             strata::spec::SamProposal dfr_sam_prop{};
             int sam_skip_fail_streak = 0;
             int sam_skip_cooldown = 0;
-            const bool srv_sam_fast_skip_on = req_df2 && o.suffix_draft > 0 && sfx.sam_mode() &&
+            const bool srv_sam_fast_skip_on = !req_grammar && req_df2 && o.suffix_draft > 0 && sfx.sam_mode() &&
 #ifdef STRATA_RTX30_CUDA
                 (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SAM_FAST_SKIP", true) ||
                  strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SAM_FAST_SKIP", true));
@@ -29849,6 +30078,33 @@ int main(int argc, char** argv) {
                 return 1;
             }
 #endif
+            std::vector<uint32_t> solo_gram_masks;
+            std::vector<int32_t> solo_gram_ridx;
+            auto prepare_solo_grammar = [&](int& T_cur, int& T_mtp_cur, int& chain_n_cur, bool& gram_runtime_err) -> bool {
+                gram_runtime_err = false;
+                if (!req_grammar) return true;
+                const int g_nw = grammar_eng.n_words();
+                if (g_nw > 0) solo_gram_masks.resize((size_t) T_cur * (size_t) g_nw);
+                if ((int) solo_gram_ridx.size() < T_cur) solo_gram_ridx.resize((size_t) T_cur);
+                std::fill_n(solo_gram_ridx.data(), T_cur, -1);
+                int gram_n_masks = 0;
+                std::string gerr;
+                if (!req_grammar->prepare_window(
+                        window.data(), T_cur, /*merged=*/(first_window && merge_T > 0), /*allow_truncate=*/true,
+                        g_nw > 0 ? solo_gram_masks.data() : nullptr, gram_n_masks,
+                        solo_gram_ridx.data(), gerr)) {
+                    std::fprintf(stderr, "strata serve: grammar prepare error: %s\n", gerr.c_str());
+                    gram_runtime_err = true;
+                    return false;
+                }
+                T_mtp_cur = std::min(T_mtp_cur, T_cur);
+                chain_n_cur = std::max(0, T_cur - T_mtp_cur);
+                if (gram_n_masks > 0 && !ver.set_window_bitmask(solo_gram_masks.data(), gram_n_masks, g_nw, solo_gram_ridx.data(), T_cur, err)) {
+                    req_grammar->rollback_window();
+                    return false;
+                }
+                return true;
+            };
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
@@ -30075,7 +30331,7 @@ int main(int argc, char** argv) {
                 }
                 bool srv_round_tree = false;
 #if defined(STRATA_HAVE_DFLASH2)
-                if (srv_ubtree_req && srv_have_tree && !first_window && !merged && (!from_sfx || !dfr_lookup) && !gated_proposal &&
+                if (!req_grammar && srv_ubtree_req && srv_have_tree && !first_window && !merged && (!from_sfx || !dfr_lookup) && !gated_proposal &&
                     chain_n == 0 && !win_forced && srv_tree16.tok[0] == x) {
                     const bool tree16_on = srv_mtp_tree || df2.tree16_mode();
                     const int max_t_tree = tree16_on ? strata::spec::TreePlan16::kMaxT : strata::spec::TreePlan::kMaxT;
@@ -30258,6 +30514,11 @@ int main(int argc, char** argv) {
 #endif
                 int T_mtp = T;
                 T += chain_n;
+                if (req_grammar && !grammar_spec_on && !merged) {
+                    T = 1;
+                    T_mtp = 1;
+                    chain_n = 0;
+                }
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
@@ -30270,6 +30531,18 @@ int main(int argc, char** argv) {
                                              : from_sfx ? sbuf[(size_t) i - 1]
                                                         : drafts[(size_t) i - 1];
                     for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                    if (req_grammar) {
+                        bool gram_runtime_err = false;
+                        if (!prepare_solo_grammar(T, T_mtp, chain_n, gram_runtime_err)) {
+                            if (gram_runtime_err) {
+                                finish = "grammar_error";
+                                break;
+                            }
+                            std::printf("ERR %s\n", err.c_str());
+                            std::fflush(stdout);
+                            return 1;
+                        }
+                    }
                 }
                 if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 drive.d.layers = 0;
@@ -30452,7 +30725,7 @@ int main(int argc, char** argv) {
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
-                else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
+                else if (!req_grammar && strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 if (ss.shared_kv && ss.shared_kv->arena && shared_kv_min_free_pages() < (int64_t) T)
@@ -30481,8 +30754,24 @@ int main(int argc, char** argv) {
                         cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                    cudaMemcpyHostToDevice);
                     }
+                    if (req_grammar) {
+                        ver.clear_window_bitmask();
+                        req_grammar->rollback_window();
+                        bool gram_runtime_err = false;
+                        if (!prepare_solo_grammar(T, T_mtp, chain_n, gram_runtime_err)) {
+                            if (gram_runtime_err) {
+                                finish = "grammar_error";
+                                run_ok = true;
+                                break;
+                            }
+                            std::printf("ERR %s\n", err.c_str());
+                            std::fflush(stdout);
+                            return 1;
+                        }
+                    }
                     run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 }
+                if (std::strcmp(finish, "grammar_error") == 0) break;
                 if (!run_ok || drive.d.failed) {
                     if (!drive.d.failed && strata::core::shared_kv_is_pool_oom_error(err) &&
                         cudaPeekAtLastError() == cudaSuccess) {
@@ -30518,6 +30807,7 @@ int main(int argc, char** argv) {
                 // from it.  One flag read per window; a request that ends by its cap or EOS never sets the flag.
                 if (stop_skip && stop_req.load() &&
                     strata::core::serve_skip_stopped_window(true, true, merged, first_window, ver.commit_deferred())) {
+                    if (req_grammar) req_grammar->rollback_window();
                     finish = "cancel";
                     break;
                 }
@@ -30592,8 +30882,19 @@ int main(int argc, char** argv) {
                         std::printf("ERR an adaptive refill failed\n");
                         return 1;
                     }
+                    if (req_grammar) req_grammar->rollback_window();
                     finish = "nonfinite";
                     break;
+                }
+                if (req_grammar) {
+                    std::string gerr;
+                    if (!req_grammar->commit_window(outv.data(), a, gerr)) {
+                        if (adapt_thr.joinable()) adapt_thr.join();
+                        std::fprintf(stderr, "strata serve: grammar commit error: %s\n", gerr.c_str());
+                        nf_hit = true;
+                        finish = "grammar_error";
+                        break;
+                    }
                 }
                 // a merged window: the drafter's rows of the prompt tokens in it, as the prompt windows give them
                 if (merged && use_mtp && !mtp.prefill(ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
@@ -31291,6 +31592,7 @@ int main(int argc, char** argv) {
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                     sl = BSlot{};
                     sl.pad_bias_free = req_bias.empty();
+                    sl.grammar = std::move(req_grammar);
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
                     sl.cached_tick = ++slot_cache_clock;

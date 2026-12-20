@@ -7,8 +7,16 @@ silently retried or returned as successful structured output.
 json_schema is checked against its schema when the package is installed - without it, only that the answer is one
 JSON object, and the server says so once.
 """
+import base64
 import json
+import os
 import threading
+
+from serve.grammar_dialect import (
+    GrammarDialect,
+    WS_NODE,
+    dialect_for_name,
+)
 
 
 class StructuredOutputError(RuntimeError):
@@ -136,9 +144,8 @@ def format_schema(response_format):
     return None
 
 
-def prepare_format(response_format, messages, with_tools=False, *, inject_prompt: bool = True):
-    """The messages (with the format's directive written into the system turn) and the validator of the reply.  `inject_prompt=False` (a model that takes the schema natively, see
-    format_schema): the format is checked and the validator built, the messages come back as they are."""
+def prepare_format(response_format, messages, with_tools=False, *, allow_any_root=False, inject_prompt: bool = True):
+    """The messages (with the format's directive written into the system turn) and the validator of the reply.  `inject_prompt=False` (native schema or engine grammar): the format is checked and the validator built, the messages come back as they are."""
     if response_format is None:
         return messages, None
     if not isinstance(response_format, dict):
@@ -158,7 +165,7 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
         if "strict" in spec and not isinstance(spec["strict"], bool):
             raise ValueError("response_format.json_schema.strict must be boolean")
         schema = spec["schema"]
-        if not _only_objects(schema, schema):
+        if not allow_any_root and not _only_objects(schema, schema):
             raise ValueError("response_format schema must accept only JSON objects at its root "
                              "(type object, or anyOf/oneOf of object schemas)")
         modules = jsonschema_modules()
@@ -189,9 +196,9 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
             validator = cls(schema, registry=Registry(retrieve=no_remote))
         except SchemaError as exc:
             raise ValueError(f"invalid response_format schema: {exc.message}") from exc
+    if response_format.get("repair_latex_escapes") is True:
+        validator = _Repairing(validator)
     if not inject_prompt:
-        if response_format.get("repair_latex_escapes") is True:
-            validator = _Repairing(validator)
         return messages, validator
     directive = ("OUTPUT FORMAT REQUIREMENT: Return exactly one JSON object matching the JSON Schema below. "
                  "No Markdown, headings, code fences, commentary, or text outside the JSON. "
@@ -202,8 +209,6 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
         # /v1/responses (#782): the schema is for the final answer; a turn that calls a tool is not an answer
         directive += ("\nThis applies only to your final answer. To use a tool, call it as usual; the JSON object is "
                       "what you write once you are done with the tools.")
-    if response_format.get("repair_latex_escapes") is True:
-        validator = _Repairing(validator)
     messages = [dict(message) for message in messages]
     if messages and messages[0].get("role") == "system":
         content = messages[0].get("content") or ""
@@ -214,6 +219,136 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
     else:
         messages.insert(0, {"role": "system", "content": directive})
     return messages, validator
+
+
+def _b64url(text: str) -> str:
+    return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def tool_strict_level(env_val: str | None = None) -> str:
+    """Normalize vLLM-compatible tool strictness floor (STRATA_GRAMMAR_TOOL_STRICT).
+
+    - "auto" (default): constrain tool_choice="auto" only when >=1 tool has strict=True;
+      non-strict sibling tools keep unconstrained argument text.
+    - "function": constrain tool-call envelope/names under tool_choice="auto"; parameters
+      are constrained only for tools with strict=True.
+    - "parameter": constrain envelope and qwen_xml parameter schemas for all tools under auto.
+    - "off": disable grammar constraints for pure tools + tool_choice="auto" (even if strict=True).
+    """
+    raw = os.environ.get("STRATA_GRAMMAR_TOOL_STRICT", "auto") if env_val is None else env_val
+    norm = str(raw).strip().lower()
+    if norm in ("", "auto"):
+        return "auto"
+    if norm == "function":
+        return "function"
+    if norm in ("parameter", "all", "1", "true", "yes", "on"):
+        return "parameter"
+    if norm in ("off", "none", "0", "false", "no"):
+        return "off"
+    return "auto"
+
+
+def build_grammar_spec(
+    response_format,
+    tools: list[dict] | None = None,
+    tool_choice: tuple[str, str | None] = ("auto", None),
+    *,
+    dialect: str | GrammarDialect = "xml",
+    tok=None,
+    think_end_id: int | None = None,
+    tool_call_id: int | None = None,
+    tool_call_end_id: int | None = None,
+    tool_strict: str | None = None,
+    parallel_tool_calls: bool = True,
+) -> dict | None:
+    """Build engine grammar keys for response_format and/or tool_choice via `GrammarDialect`."""
+    dialect_obj = dialect if isinstance(dialect, GrammarDialect) else dialect_for_name(str(dialect or "xml"))
+    tc_kind, tc_name = tool_choice
+    active_tools = list(tools or []) if tc_kind != "none" else []
+
+    kind = response_format.get("type") if isinstance(response_format, dict) else None
+    has_structured_rf = kind in ("json_object", "json_schema")
+    if not has_structured_rf:
+        if not active_tools or not dialect_obj.supports_tools:
+            return None
+        if tc_kind == "auto":
+            strict_lvl = tool_strict_level(tool_strict)
+            any_strict = any(t.get("strict") is True for t in active_tools)
+            if not ((strict_lvl in ("function", "parameter")) or (strict_lvl == "auto" and any_strict)):
+                return None
+            out: dict = {}
+            if isinstance(think_end_id, int) and think_end_id >= 0:
+                out["grammar_after"] = think_end_id
+            fmt = dialect_obj.build_triggered_tools(
+                active_tools,
+                tok,
+                strict_all=(strict_lvl == "parameter"),
+                parallel_tool_calls=parallel_tool_calls,
+                tool_call_id=tool_call_id,
+                tool_call_end_id=tool_call_end_id,
+            )
+            tag_doc = {"type": "structural_tag", "format": fmt}
+            out["grammar_tag"] = _b64url(json.dumps(tag_doc, ensure_ascii=False, separators=(",", ":")))
+            return out
+        if tc_kind not in ("required", "named"):
+            return None
+        schema = None
+    else:
+        schema = {"type": "object"} if kind == "json_object" else response_format["json_schema"]["schema"]
+
+    out = {}
+    if isinstance(think_end_id, int) and think_end_id >= 0:
+        out["grammar_after"] = think_end_id
+
+    if active_tools:
+        if not dialect_obj.supports_tools:
+            raise ValueError(
+                f"structured grammar with tools is not supported for tool dialect {dialect_obj.name!r}"
+            )
+        if tc_kind == "named":
+            selected = [t for t in active_tools if t.get("name") == tc_name]
+            if not selected:
+                raise ValueError(f"unknown tool_choice function: {tc_name}")
+        else:
+            selected = active_tools
+
+        tool_nodes = [
+            {
+                "type": "sequence",
+                "elements": [
+                    WS_NODE,
+                    dialect_obj.build_tool_tag(
+                        t,
+                        tok,
+                        strict_params=True,
+                        tool_call_id=tool_call_id,
+                        tool_call_end_id=tool_call_end_id,
+                    ),
+                ],
+            }
+            for t in selected
+        ]
+        tool_choice_node = tool_nodes[0] if len(tool_nodes) == 1 else {"type": "or", "elements": tool_nodes}
+        tools_call = {"type": "plus", "content": tool_choice_node} if parallel_tool_calls else tool_choice_node
+
+        if tc_kind in ("required", "named") or not has_structured_rf:
+            fmt = tools_call
+        else:
+            # tool_choice == "auto" with response_format: strict tool calls OR [lead_ws, json_schema]
+            json_branch = {
+                "type": "sequence",
+                "elements": [WS_NODE, {"type": "json_schema", "style": "json", "json_schema": schema}],
+            }
+            fmt = {"type": "or", "elements": [tools_call, json_branch]}
+        tag_doc = {"type": "structural_tag", "format": fmt}
+        out["grammar_tag"] = _b64url(json.dumps(tag_doc, ensure_ascii=False, separators=(",", ":")))
+        return out
+
+    if kind == "json_object":
+        out["grammar_mode"] = "json_object"
+    else:
+        out["grammar_schema"] = _b64url(json.dumps(schema, ensure_ascii=False, separators=(",", ":")))
+    return out
 
 
 def extract_json(text: str) -> str:

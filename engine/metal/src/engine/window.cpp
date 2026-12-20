@@ -40,6 +40,7 @@
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/grammar/constrained.hpp"
 namespace strata::gpu { void* host_view(const void* device_pointer); }
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -578,6 +579,7 @@ private:
     };
     std::vector<std::unique_ptr<SeqSet>> sets_;     // [0] the spare the main state is exchanged with, [b + 1] slot b
     std::map<const strata::core::SessionState*, int> set_of_ss_;
+    std::vector<float> saved_row0_lm_;
     int active_ = 0;
     void swap_state(SeqSet& o);
     void alloc_set(SeqSet& o, bool real, int idx = 0);
@@ -677,6 +679,64 @@ private:
     std::vector<float> lp_row_;
     std::vector<std::pair<float, int32_t>> lp_top_;
     void logpos(int Tn, const int32_t* tokens, int64_t pos0, bool head);
+    const uint32_t* bmask_ptr_ = nullptr;
+    int bmask_n_masks_ = 0;
+    int bmask_n_words_ = 0;
+    const int32_t* bmask_ridx_ = nullptr;
+    int bmask_n_rows_ = 0;
+    uint32_t premask_nf_mask_ = 0;
+    bool premask_nf_valid_ = false;
+public:
+    void set_bitmask(const uint32_t* masks, int n_masks, int n_words, const int32_t* ridx, int n_rows) {
+        bmask_ptr_ = masks;
+        bmask_n_masks_ = n_masks;
+        bmask_n_words_ = n_words;
+        bmask_ridx_ = ridx;
+        bmask_n_rows_ = n_rows;
+    }
+    bool has_bitmask() const {
+        return bmask_ptr_ != nullptr && bmask_n_masks_ > 0 && bmask_n_words_ > 0 && bmask_ridx_ != nullptr && bmask_n_rows_ > 0;
+    }
+    void clear_premask_nf() {
+        premask_nf_mask_ = 0;
+        premask_nf_valid_ = false;
+    }
+    // Scan raw logits in unified memory BEFORE apply_bitmask() injects -INFINITY, so #879
+    // non-finite detection does not confuse grammar masks with numerical divergence.
+    void record_premask_nf(int T) {
+        uint32_t mask = 0;
+        const int lim = std::min({T, head_rows_, MAXT, 32});
+        typedef uint32_t __attribute__((may_alias)) u32_alias;
+        for (int t = 0; t < lim; ++t) {
+            const float* row = logits_row(t);
+            if (!row) continue;
+            const u32_alias* u = reinterpret_cast<const u32_alias*>(row);
+            for (int64_t i0 = 0; i0 < n_vocab_; i0 += 4096) {
+                const int64_t i1 = i0 + 4096 < n_vocab_ ? i0 + 4096 : n_vocab_;
+                uint32_t hit = 0;
+                for (int64_t i = i0; i < i1; ++i) hit |= (uint32_t) ((u[i] & 0x7f800000u) == 0x7f800000u);
+                if (hit) { mask |= 1u << t; break; }
+            }
+        }
+        premask_nf_mask_ = mask;
+        premask_nf_valid_ = true;
+    }
+    bool premask_nf(uint32_t* out_mask) const {
+        if (!premask_nf_valid_) return false;
+        if (out_mask) *out_mask = premask_nf_mask_;
+        return true;
+    }
+    void apply_bitmask(const uint32_t* masks, int n_masks, int n_words, const int32_t* ridx, int n_rows) {
+        if (!masks || n_masks <= 0 || n_words <= 0 || !ridx || n_rows <= 0 || !lm_.ptr || head_rows_ <= 0) return;
+        strata::grammar::apply_token_bitmask_host(
+            lm_.as<float>(), masks, ridx, std::min(n_rows, head_rows_), (int) n_vocab_, n_words, n_masks);
+    }
+    void apply_pending_bitmask() {
+        if (has_bitmask()) {
+            apply_bitmask(bmask_ptr_, bmask_n_masks_, bmask_n_words_, bmask_ridx_, bmask_n_rows_);
+        }
+    }
+private:
     // STRATA_METAL_PROFILE=1: where a window's time goes, per window size (printed when the window goes away)
     struct Prof { int64_t n = 0; double pre = 0, rg = 0, gpu = 0, fin = 0, all = 0; };
     std::map<int, Prof> prof_;
@@ -2865,14 +2925,30 @@ bool Window::run_slots(const int* rows, int S, const int32_t* tokens, const int6
         return run_rows(rows, S, tokens, pos, out, err, head);
     }
     bool ok = true;
+    const bool preserve_multi_lm = head && S > 1 && S <= MAXT && lm_.ptr && n_vocab_ > 0;
+    if (preserve_multi_lm) {
+        saved_row0_lm_.resize((size_t) n_vocab_);
+    }
     for (int t = 0; t < S && ok; ++t) {
         if (rows[t] < 0 || rows[t] >= n_slots()) { err = "metal window: a batch row names a slot that does not exist"; ok = false; break; }
         activate(rows[t] + 1);
         // a one-token window commits its row in its own step; commit(1) adds the PLE history and the session's token pair,
         // which read buffers the next window rewrites
         ok = run(1, tokens + t, pos[t], head, out ? (out + t) : nullptr, err) && commit(1, err);
+        if (ok && preserve_multi_lm) {
+            float* lm = lm_.as<float>();
+            if (t == 0) {
+                std::memcpy(saved_row0_lm_.data(), lm, (size_t) n_vocab_ * sizeof(float));
+            } else {
+                std::memcpy(lm + (size_t) t * (size_t) n_vocab_, lm, (size_t) n_vocab_ * sizeof(float));
+            }
+        }
     }
     activate(0);
+    if (ok && preserve_multi_lm) {
+        std::memcpy(lm_.as<float>(), saved_row0_lm_.data(), (size_t) n_vocab_ * sizeof(float));
+        head_rows_ = S;
+    }
     return ok;
 }
 
@@ -4753,12 +4829,32 @@ bool window_sample_slot_row(void* w, int row, const strata::kernels::SamplerPara
 void window_set_sampling(void* w, const strata::kernels::SamplerParams* sp, const int32_t* hist, int hist_len) {
     ((Window*) w)->set_sampling(sp, hist, hist_len);
 }
+void window_set_bitmask(void* w, const uint32_t* host_masks, int n_masks, int n_words,
+                        const int32_t* row_mask_idx, int n_rows) {
+    ((Window*) w)->set_bitmask(host_masks, n_masks, n_words, row_mask_idx, n_rows);
+}
+void window_apply_bitmask(void* w, const uint32_t* host_masks, int n_masks, int n_words,
+                          const int32_t* row_mask_idx, int n_rows) {
+    ((Window*) w)->apply_bitmask(host_masks, n_masks, n_words, row_mask_idx, n_rows);
+}
+bool window_premask_nf(void* w, uint32_t* out_mask) {
+    return ((Window*) w)->premask_nf(out_mask);
+}
 bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err) {
     // STRATA_LOGPOS (the quant yardstick, the KL harness): every window's head logits are read, also the prompt's
     // windows that sample nothing (head_sampling off)
     static const bool logpos = std::getenv("STRATA_LOGPOS") != nullptr;
     Window* win = (Window*) w;
-    if (!win->run(T, tokens, pos0, head || logpos, out, err)) return false;
+    win->clear_premask_nf();
+    if (!win->run(T, tokens, pos0, head || logpos, out, err)) {
+        win->set_bitmask(nullptr, 0, 0, nullptr, 0);
+        return false;
+    }
+    if (head && win->has_bitmask()) {
+        win->record_premask_nf(T);
+        win->apply_pending_bitmask();
+    }
+    win->set_bitmask(nullptr, 0, 0, nullptr, 0);
     return !head || win->sample_rows(T, out, err);   // a sampled / penalised / biased request: the head rows' tokens by the sampler chain (nothing to do for greedy)
 }
 void window_reset(const strata::core::SessionState* ss) {
