@@ -1750,18 +1750,25 @@ class StrataEngine:
 
     @staticmethod
     def _grammar_keys(sampling: dict) -> str:
-        """Serialize `_strata_grammar` key/value parameters when attached by capability gating."""
+        """Serialize validated `_strata_grammar` key/value parameters when attached by capability gating."""
         gram = sampling.get("_strata_grammar")
         if not isinstance(gram, dict):
             return ""
         out = ""
-        for gk in ("grammar_mode", "grammar_schema", "grammar_tag", "grammar_after", "grammar_from"):
+        mode = gram.get("grammar_mode")
+        if mode == "json_object":
+            out += " grammar_mode=json_object"
+        for gk in ("grammar_schema", "grammar_tag"):
             gv = gram.get(gk)
-            if gv is not None and gv != "":
+            if isinstance(gv, str) and gv and len(gv) <= 1_400_000 and re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", gv):
+                out += f" {gk}={gv}"
+        for gk in ("grammar_after", "grammar_from"):
+            gv = gram.get(gk)
+            if isinstance(gv, int) and not isinstance(gv, bool) and gv >= 0:
                 out += f" {gk}={gv}"
         return out
 
-    def check_grammar(self, sampling: dict, cancel: threading.Event | None = None, timeout: float | None = None) -> None:
+    def check_grammar(self, sampling: dict, cancel: threading.Event | None = None, timeout: float | None = 30.0) -> None:
         """Validate/warm-compile `_strata_grammar` on the engine before HTTP SSE headers are sent."""
         if not getattr(self, "can_grammar", False):
             return
@@ -2420,7 +2427,8 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
-        keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
+        keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items()
+                                    if k != HOLD_KEY and (k != "_strata_grammar" or getattr(self, "can_grammar", False))},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
                                    ling32=getattr(self, "ling32_engine", False),
@@ -3054,9 +3062,12 @@ class StrataEngine:
         want_lp = top_logprobs(sampling or {}) is not None
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
+        safe_sampling = sampling or {}
+        if not getattr(self, "can_grammar", False) and "_strata_grammar" in safe_sampling:
+            safe_sampling = {k: v for k, v in safe_sampling.items() if k != "_strata_grammar"}
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(safe_sampling, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(safe_sampling, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -4079,11 +4090,7 @@ def tokenizer_dir_args(cfg: dict, exe: str | None) -> list[str]:
     tdir = cfg.get("_tokenizer_dir") or cfg.get("tokenizer")
     if not tdir or not (Path(str(tdir)) / "vocab.json").exists() or not exe:
         return []
-    try:
-        with open(engine_binary(exe, cfg), "rb") as f:
-            if b"--tokenizer-dir" not in f.read():
-                return []
-    except OSError:
+    if engine_has_text(engine_binary(exe, cfg), b"--tokenizer-dir") is not True:
         return []
     return ["--tokenizer-dir", str(tdir)]
 
@@ -8831,6 +8838,7 @@ def make_handler(svc: Service):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                req.pop("_strata_grammar", None)  # internal key: never accept from HTTP clients
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))

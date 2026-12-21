@@ -459,7 +459,7 @@ bool GrammarEngine::init(
         if (detail::parse_token_type_json(ttype_text, ttypes)) {
             const size_t m = std::min(vocab.size(), ttypes.size());
             for (size_t i = 0; i < m; ++i) {
-                if (ttypes[i] == 5) vocab[i].clear(); // unused vocab slots in GGUF
+                if (ttypes[i] == 5) vocab[i].clear(); // unused vocab slots
             }
         }
     }
@@ -533,7 +533,7 @@ std::unique_ptr<RequestGrammar> GrammarEngine::create_request(const GrammarSpec&
                 char* endp = nullptr;
                 errno = 0;
                 const long v = std::strtol(e, &endp, 10);
-                if (errno != 0 || endp == e || *endp != '\0') return 16;
+                if (errno != 0 || endp == e || *endp != '\0' || v > std::numeric_limits<int>::max()) return 16;
                 return v > 0 ? std::optional<int>((int) v) : std::nullopt;
             }();
             auto compile_json_with_ws = [&](const std::string& schema_str) {
@@ -584,20 +584,20 @@ bool GrammarEngine::decode_base64url(const std::string& in, std::string& out) {
         if (c >= 'A' && c <= 'Z') return c - 'A';
         if (c >= 'a' && c <= 'z') return c - 'a' + 26;
         if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '-' || c == '+') return 62;
-        if (c == '_' || c == '/') return 63;
+        if (c == '-') return 62;
+        if (c == '_') return 63;
         return -1;
     };
     uint32_t val = 0;
     int valb = -8;
-    bool seen_pad = false;
+    int pad_count = 0;
     int non_pad = 0;
     for (unsigned char c : in) {
         if (c == '=') {
-            seen_pad = true;
+            if (++pad_count > 2) return false;
             continue;
         }
-        if (seen_pad) return false;
+        if (pad_count > 0) return false;
         const int d = dec_char(c);
         if (d < 0) return false;
         ++non_pad;
@@ -663,17 +663,32 @@ bool finalize_grammar_spec(const GrammarKvState& st, GrammarSpec& out, std::stri
     }
     out.after_token = st.after_token;
     out.replay_from = st.replay_from;
+    constexpr size_t kMaxGrammarPayloadBytes = 1024u * 1024u;
+    constexpr size_t kMaxGrammarB64Bytes = (kMaxGrammarPayloadBytes * 4u) / 3u + 8u;
+    const int n_specs = (!st.tag_b64.empty() ? 1 : 0) + (!st.schema_b64.empty() ? 1 : 0) + (!st.mode.empty() ? 1 : 0);
+    if (n_specs > 1) {
+        err = "conflicting grammar keys (specify at most one of grammar_mode, grammar_schema, grammar_tag)";
+        return false;
+    }
     if (!st.tag_b64.empty()) {
+        if (st.tag_b64.size() > kMaxGrammarB64Bytes) {
+            err = "grammar_tag exceeds maximum payload size";
+            return false;
+        }
         out.kind = GrammarKind::StructuralTag;
-        if (!GrammarEngine::decode_base64url(st.tag_b64, out.payload)) {
+        if (!GrammarEngine::decode_base64url(st.tag_b64, out.payload) || out.payload.size() > kMaxGrammarPayloadBytes) {
             err = "invalid base64url grammar_tag";
             return false;
         }
         return true;
     }
     if (!st.schema_b64.empty()) {
+        if (st.schema_b64.size() > kMaxGrammarB64Bytes) {
+            err = "grammar_schema exceeds maximum payload size";
+            return false;
+        }
         out.kind = GrammarKind::JsonSchema;
-        if (!GrammarEngine::decode_base64url(st.schema_b64, out.payload)) {
+        if (!GrammarEngine::decode_base64url(st.schema_b64, out.payload) || out.payload.size() > kMaxGrammarPayloadBytes) {
             err = "invalid base64url grammar_schema";
             return false;
         }

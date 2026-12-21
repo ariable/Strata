@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from serve import hytk, toolformat
+from serve import hytk, ling32_dialect, nemochonk_dialect, toolformat
 
 DEFAULT_THINK_END = "</think>"
 WS_NODE = {"type": "regex", "pattern": "[ \\t\\n\\r]{0,4}"}
@@ -247,17 +247,17 @@ class NemoChonkDialect(GrammarDialect):
 
     name = "nemochonk"
     supports_tools = True
-    default_think_end = "[/THINK]"
-    call_open = "[TOOL_CALLS]"
+    default_think_end = nemochonk_dialect.THINK_END
+    call_open = nemochonk_dialect.CALLS
     call_close = ""
 
     @staticmethod
     def _call_content(tool: dict, tok=None, *, strict_params: bool) -> dict:
         name = tool.get("name") or ""
         params = _normalize_object_schema(tool.get("parameters")) if strict_params else {"type": "object"}
-        args_boundary, _ = _tag_boundary(tok, "[ARGS]")
+        args_boundary, _ = _tag_boundary(tok, nemochonk_dialect.ARGS)
         args_node = (
-            {"type": "const_string", "value": "[ARGS]"}
+            {"type": "const_string", "value": nemochonk_dialect.ARGS}
             if isinstance(args_boundary, str)
             else args_boundary
         )
@@ -362,12 +362,12 @@ class XmlKvDialect(GrammarDialect):
     def ling32(cls) -> "XmlKvDialect":
         return cls(
             "ling32",
-            call_open="<tool_call>",
-            call_close="</tool_call>",
-            key_open="<arg_key>",
-            key_close="</arg_key>",
-            val_open="<arg_value>",
-            val_close="</arg_value>",
+            call_open=ling32_dialect.CALL,
+            call_close=ling32_dialect.CALL_END,
+            key_open=ling32_dialect.KEY,
+            key_close=ling32_dialect.KEY_END,
+            val_open=ling32_dialect.VAL,
+            val_close=ling32_dialect.VAL_END,
             default_think_end=DEFAULT_THINK_END,
         )
 
@@ -514,21 +514,4 @@ def _resolve_dialect_for_service(svc) -> GrammarDialect:
 
 def dialect_for_service(svc) -> GrammarDialect:
     """Resolve the active `GrammarDialect` from a Strata `Service` (template first, parser_cls fallback)."""
-    tmpl = getattr(svc, "template", None) or getattr(svc, "ct", None)
-    cache_key = (
-        id(tmpl),
-        getattr(tmpl, "source", None) if tmpl is not None else None,
-        getattr(svc, "parser_cls", None),
-        getattr(svc, "family", None),
-        getattr(svc, "nemochonk", False),
-        getattr(svc, "think_end", None),
-    )
-    cached = getattr(svc, "_grammar_dialect_cache", None)
-    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
-        return cached[1]
-    dialect = _resolve_dialect_for_service(svc)
-    try:
-        svc._grammar_dialect_cache = (cache_key, dialect)
-    except AttributeError:
-        pass
-    return dialect
+    return _resolve_dialect_for_service(svc)

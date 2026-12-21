@@ -965,6 +965,34 @@ class GrammarDialectV2Test(unittest.TestCase):
         self.assertIn("OUTPUT FORMAT REQUIREMENT", msgs[0]["content"])
         self.assertIsNone(force)
 
+    def test_grammar_keys_rejects_wire_injection_and_http_strips_internal_key(self):
+        # _grammar_keys drops newline/whitespace injection, invalid modes, non-url-safe base64, and bool ints
+        bad = {
+            "_strata_grammar": {
+                "grammar_mode": "json_object\nQUIT",
+                "grammar_schema": "abc+def/ghi",
+                "grammar_tag": "eyJhIjoxfQ===",
+                "grammar_after": True,
+                "grammar_from": -1,
+            }
+        }
+        self.assertEqual(StrataEngine._grammar_keys(bad), "")
+        self.assertEqual(StrataEngine.sampling_keys(bad), "")
+        self.assertEqual(StrataEngine.sampling_keys(bad, nemochonk=True), "")
+
+        # Valid base64url + int pass cleanly
+        good = {
+            "_strata_grammar": {
+                "grammar_mode": "json_object",
+                "grammar_after": 248069,
+                "grammar_from": 0,
+            }
+        }
+        self.assertEqual(
+            StrataEngine._grammar_keys(good),
+            " grammar_mode=json_object grammar_after=248069 grammar_from=0",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

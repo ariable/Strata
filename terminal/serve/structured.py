@@ -221,8 +221,14 @@ def prepare_format(response_format, messages, with_tools=False, *, allow_any_roo
     return messages, validator
 
 
+MAX_GRAMMAR_PAYLOAD_BYTES = 1024 * 1024
+
+
 def _b64url(text: str) -> str:
-    return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii")
+    raw = text.encode("utf-8")
+    if len(raw) > MAX_GRAMMAR_PAYLOAD_BYTES:
+        raise ValueError(f"grammar payload exceeds {MAX_GRAMMAR_PAYLOAD_BYTES} bytes")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
 
 
 def tool_strict_level(env_val: str | None = None) -> str:
@@ -312,6 +318,7 @@ def build_grammar_spec(
         else:
             selected = active_tools
 
+        strict_lvl = tool_strict_level(tool_strict)
         tool_nodes = [
             {
                 "type": "sequence",
@@ -320,7 +327,8 @@ def build_grammar_spec(
                     dialect_obj.build_tool_tag(
                         t,
                         tok,
-                        strict_params=True,
+                        strict_params=(True if (tc_kind in ("required", "named") or not has_structured_rf)
+                                       else (strict_lvl == "parameter" or t.get("strict") is True)),
                         tool_call_id=tool_call_id,
                         tool_call_end_id=tool_call_end_id,
                     ),
