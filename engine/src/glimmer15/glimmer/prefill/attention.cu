@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <math_constants.h>
 #include "glimmer/kernels/norm_internal.cuh"
 #include "glimmer/target/target_engine.hpp"
@@ -36,6 +37,16 @@ __global__ void expand(Cache c,int rows,uint4* k,uint4* v){
     if((c.error&&*c.error)||i>=(*c.pos+rows)*c.kv()*16)return;
     k[i]=dequant(((KV32*)c.k)[i/4],i%4);
     v[i]=dequant(((KV32*)c.v)[i/4],i%4);
+}
+__global__ void expand_window(Cache c,int k0,int win,int rows,uint4* k,uint4* v){
+    int live=*c.pos+rows;
+    if((c.error&&*c.error)||k0>=live)return;
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    int count=min(win,live-k0);
+    if(i>=count*c.kv()*16)return;
+    size_t src=size_t(k0)*c.kv()*16+i;
+    k[i]=dequant(((KV32*)c.k)[src/4],int(src%4));
+    v[i]=dequant(((KV32*)c.v)[src/4],int(src%4));
 }
 __device__ __forceinline__ void cp(B* dst,const B* src,int count){
     asm volatile("cp.async.cg.shared.global [%0],[%1],16,%2;" ::
@@ -206,9 +217,146 @@ __global__ void post(B* out,Quant z){
 }
 
 __global__ void offset(int *dst,const int *src,int skip){*dst=*src+skip;}
+
+template<int G>
+__global__ __launch_bounds__(G*32) void flash_window_tile(
+        Cache c,int k0,int win,int rows,const B* q,const B* dk,const B* dv,Partial* out){
+    __shared__ __align__(16) B keys[2][16][136],values[2][16][136];
+    int lane=threadIdx.x%32,rr=lane/4,t=lane%4;
+    int h=blockIdx.y*G+threadIdx.x/32,pos=*c.pos+blockIdx.z*16;
+    rows=min(rows-int(blockIdx.z)*16,16);
+    q+=blockIdx.z*16*c.heads*128;
+    int end=min(pos+rows,k0+win);
+    if((c.error&&*c.error)||end<=k0){
+        if(lane<rows)
+            out[(blockIdx.z*16+lane)*c.heads+h].mass=0.f;
+        return;
+    }
+    float acc[16][4]={};
+    float peak[2]={-CUDART_INF_F,-CUDART_INF_F},mass[2]={};
+    int ar=rr*c.heads;
+    int br=(rr+8)*c.heads;
+    Word qa[8][4];
+    #pragma unroll
+    for(int i=0;i<8;i++){
+        auto a=(const Word*)(q+(ar+h)*128+16*i+2*t);
+        auto b=(const Word*)(q+(br+h)*128+16*i+2*t);
+        qa[i][0]=a[0];qa[i][1]=b[0];qa[i][2]=a[4];qa[i][3]=b[4];
+    }
+    int kvh=h/16,kv=c.kv();
+    auto fetch=[&](int base,int stage){
+        #pragma unroll
+        for(int u=threadIdx.x;u<256;u+=32*G){
+            int i=u/16,col=(u%16)*8;
+            int tok=base+i;
+            int local=tok<end?tok-k0:0;
+            int off=(local*kv+kvh)*128+col;
+            cp(&keys[stage][i][col],dk+off,tok<end?16:0);
+            cp(&values[stage][i][col],dv+off,tok<end?16:0);
+        }
+    };
+    fetch(k0,0);
+    asm volatile("cp.async.commit_group;":::"memory");
+    #pragma unroll 1
+    for(int base=k0,stage=0;base<end;base+=16,stage^=1){
+        if(base+16<end)fetch(base+16,stage^1);
+        asm volatile("cp.async.commit_group; cp.async.wait_group 1;":::"memory");
+        __syncthreads();
+        auto& K=keys[stage];auto& V=values[stage];
+        float z[2][4]={};
+        #pragma unroll
+        for(int i=0;i<8;++i){
+            int col=16*i+2*t;
+            #pragma unroll
+            for(int j=0;j<2;++j){
+                auto w=(const Word*)&K[rr+j*8][col];
+                mm(z[j],qa[i][0],qa[i][1],qa[i][2],qa[i][3],w[0],w[4]);
+            }
+        }
+        float old[2];
+        #pragma unroll
+        for(int m=0;m<2;++m){
+            int row=rr+8*m;float mx=peak[m];
+            #pragma unroll
+            for(int j=0;j<4;++j){
+                int at=base+(j/2)*8+2*t+j%2;
+                auto& u=z[j/2][2*m+j%2];
+                u=at<end&&at<=pos+row?u*0.08838834764831845f:-CUDART_INF_F;
+                mx=fmaxf(mx,u);
+            }
+            mx=fmaxf(mx,__shfl_xor_sync(~0u,mx,1));
+            mx=fmaxf(mx,__shfl_xor_sync(~0u,mx,2));
+            bool active=mx!=-CUDART_INF_F;
+            old[m]=active?expf(peak[m]-mx):0.f;
+            float den=0;
+            #pragma unroll
+            for(int j=0;j<4;++j){
+                auto& u=z[j/2][2*m+j%2];
+                u=active?expf(u-mx):0.f;den+=u;
+            }
+            den+=__shfl_xor_sync(~0u,den,1);
+            den+=__shfl_xor_sync(~0u,den,2);
+            mass[m]=mass[m]*old[m]+den;peak[m]=mx;
+        }
+        Word hi[4],lo[4];
+        #pragma unroll
+        for(int j=0;j<4;++j){
+            float a=z[j/2][j%2*2],b=z[j/2][j%2*2+1];
+            hi[j]=pair(a,b);lo[j]=pair(a-float(B(a)),b-float(B(b)));
+        }
+        #pragma unroll
+        for(int j=0;j<16;++j){
+            Word x,y,addr=__cvta_generic_to_shared(&V[lane%16][8*j]);
+            asm("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                :"=r"(x),"=r"(y):"r"(addr));
+            #pragma unroll
+            for(int i=0;i<4;++i)acc[j][i]*=old[i/2];
+            mm(acc[j],hi[0],hi[1],hi[2],hi[3],x,y);
+            mm(acc[j],lo[0],lo[1],lo[2],lo[3],x,y);
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for(int m=0;m<2;++m){
+        int row=rr+8*m;
+        if(row>=rows)continue;
+        auto& dst=out[(blockIdx.z*16+row)*c.heads+h];
+        if(!t){dst.peak=peak[m];dst.mass=mass[m];}
+        #pragma unroll
+        for(int j=0;j<16;++j){
+            dst.y[j*8+2*t]=acc[j][m*2];dst.y[j*8+2*t+1]=acc[j][m*2+1];
+        }
+    }
+}
+__global__ void accum_window(Cache c,int k0,int stride,Partial* accum,const Partial* tile){
+    if((c.error&&*c.error)||k0>=*c.pos+stride)return;
+    const auto& src=tile[blockIdx.x];
+    auto& dst=accum[blockIdx.x];
+    int d=threadIdx.x;
+    float sm=src.mass;
+    float dm=dst.mass;
+    float sp=src.peak,dp=dst.peak;
+    __syncthreads();
+    if(sm<=0.f)return;
+    if(dm<=0.f){
+        dst.y[d]=src.y[d];
+        if(!d){dst.peak=sp;dst.mass=sm;}
+        return;
+    }
+    float top=fmaxf(dp,sp);
+    float a=expf(dp-top),b=expf(sp-top);
+    dst.y[d]=dst.y[d]*a+src.y[d]*b;
+    if(!d){dst.peak=top;dst.mass=dm*a+sm*b;}
+}
+__global__ void finalize_stream(const Partial* accum,const B* gate,B* out){
+    int d=threadIdx.x,idx=blockIdx.x*128+d;
+    const auto& p=accum[blockIdx.x];
+    B sig=B(1.f/(1.f+expf(-float(gate[idx]))));
+    out[idx]=B(float(B(p.y[d]/p.mass))*float(sig));
+}
 } // namespace
 
-void prefill_attention(Cache c,int m,int chunk,Workspace& w,Quant z,cudaStream_t st){
+void prefill_attention(Cache c,int m,int chunk,int prefill_chunk,Workspace& w,Quant z,cudaStream_t st){
     if(!w.cursor)throw std::invalid_argument("wide prefill cursor");
     // The 2176-position ring must hold both the preceding 2047 keys and
     // the new rows until attention finishes. Global KV is not circular.
@@ -222,11 +370,29 @@ void prefill_attention(Cache c,int m,int chunk,Workspace& w,Quant z,cudaStream_t
         }
         prepare(c,stride,q,w.k+i*c.kv()*128,w.v+i*c.kv()*128,st);
         int off=i*c.heads*128;
-        if(n>1024||(c.global&&!w.decoded_k)||std::getenv("GLIMMER_STRICT_FP32")){
+        static const bool strict_fp32=std::getenv("GLIMMER_STRICT_FP32")!=nullptr;
+        static const bool stream_attn=std::getenv("GLIMMER_PP_ATTN_STREAM")&&
+                                      std::atoi(std::getenv("GLIMMER_PP_ATTN_STREAM"))!=0;
+        if(c.global&&w.decoded_k&&w.decoded_cap<c.bucket&&!strict_fp32&&stream_attn){
+            dim3 grid(1,c.heads/4,stride/16);
+            int ex_blocks=(w.decoded_cap*c.kv()*16+255)/256;
+            Partial* tmp_p=w.partial+size_t(stride)*c.heads;
+            for(int k0=0;k0<c.bucket;k0+=w.decoded_cap){
+                expand_window<<<ex_blocks,256,0,st>>>(c,k0,w.decoded_cap,stride,
+                                                      (uint4*)w.decoded_k,(uint4*)w.decoded_v);
+                flash_window_tile<4><<<grid,128,0,st>>>(c,k0,w.decoded_cap,stride,q,
+                                                        w.decoded_k,w.decoded_v,
+                                                        k0==0?w.partial:tmp_p);
+                if(k0>0)
+                    accum_window<<<stride*c.heads,128,0,st>>>(c,k0,stride,w.partial,tmp_p);
+            }
+            finalize_stream<<<stride*c.heads,128,0,st>>>(w.partial,w.gate+off,w.x+off);
+        }else if(n>1024||(c.global&&(!w.decoded_k||w.decoded_cap<c.bucket))||strict_fp32){
+            int pc=(c.global&&!strict_fp32)?prefill_chunk:chunk;
             for(int j=0;j<stride;j+=128){
                 offset<<<1,1,0,st>>>(w.cursor,pos,i+j);
                 auto sub=c;sub.pos=w.cursor;
-                attention(sub,128,chunk,q+j*c.heads*128,w.gate+off+j*c.heads*128,
+                attention(sub,128,pc,q+j*c.heads*128,w.gate+off+j*c.heads*128,
                           w.x+off+j*c.heads*128,w.partial,{},st);
             }
         }else{

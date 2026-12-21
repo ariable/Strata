@@ -1,8 +1,9 @@
 #include "target_engine.hpp"
+#include <cstdlib>
 #include <stdexcept>
 #include "glimmer/kernels/norm_internal.cuh"
 namespace glimmer::target {
-void prefill_attention(Cache,int,int,Workspace&,Quant,cudaStream_t);
+void prefill_attention(Cache,int,int,int,Workspace&,Quant,cudaStream_t);
 __global__ void start(State *s,int m,int cap) {
     if(s->error || s->pending || s->pos<0 || s->pos>cap-m) {
         s->error=1;
@@ -34,6 +35,9 @@ Engine::Engine(Config cfg,Workspace buffers,Linear &l):c(cfg),w(buffers),linear(
        (c.chunk!=256 && c.chunk!=512 && c.chunk!=1024) ||
        !w.z.amax || !w.z.sum || !w.z.a || !w.z.scale)
         throw std::invalid_argument("target configuration");
+    if(c.prefill_chunk==0) c.prefill_chunk=c.chunk;
+    if(c.prefill_chunk<c.chunk || c.prefill_chunk%128 || c.prefill_chunk>8192)
+        throw std::invalid_argument("target prefill_chunk configuration");
     init_attention();
 }
 // SUM and the residual update are complete on every rank. Replace the
@@ -88,10 +92,13 @@ void Engine::shadow(int m,cudaStream_t s) {
         Quant local{};
         local.amax=w.z.amax;
         Quant z=no_row?none:(tp?local:w.z);
-        if(m>128)prefill_attention(kv,m,c.chunk,w,z,s);
+        if(m>128)prefill_attention(kv,m,c.chunk,c.prefill_chunk,w,z,s);
         else{
             prepare(kv,m,w.q,w.k,w.v,s);
-            attention(kv,m,c.chunk,w.q,w.gate,w.x,w.partial,z,s);
+            static const bool strict_fp32=std::getenv("GLIMMER_STRICT_FP32")!=nullptr;
+            int ac=(m>16 && kv.global && (!w.decoded_k || w.decoded_cap<c.bucket) && !strict_fp32)
+                   ? c.prefill_chunk : c.chunk;
+            attention(kv,m,ac,w.q,w.gate,w.x,w.partial,z,s);
         }
         linear.mark("verify");
         if(tp&&!no_row) {

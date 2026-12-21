@@ -93,6 +93,30 @@ def weights(root, device):
     return result
 
 
+def packed_weights(root, device):
+    import torch
+    from safetensors import safe_open
+    tensors = {}
+    meta = {}
+    with safe_open(root / "model-00004-of-00004.safetensors", framework="pt") as file:
+        keys = set(file.keys())
+        for key in sorted(keys):
+            if key.endswith((".weight_scale", ".weight_min")):
+                continue
+            value = file.get_tensor(key)
+            name = key.removeprefix("model.").removesuffix("_packed")
+            scale_key = "model." + name + "_scale"
+            if scale_key in keys:
+                is_packed = key.endswith("_packed")
+                scale = file.get_tensor(scale_key).to(device=device)
+                min_t = file.get_tensor("model." + name + "_min").to(device=device) if is_packed else None
+                tensors[name] = value.to(device=device)
+                meta[name] = (is_packed, scale, min_t)
+            else:
+                tensors[name] = value.to(device=device, dtype=torch.bfloat16)
+    return tensors, meta
+
+
 def positions(table, h, w, theta, dim):
     import torch
     device = table.device
@@ -127,22 +151,55 @@ def positions(table, h, w, theta, dim):
     return pos, order, lengths, cos, sin
 
 
-def encode(patches, grid, tensors, config):
+def encode(patches, grid, tensors, config, *, compute_device=None, quant_meta=None):
     import torch
     import torch.nn.functional as F
     cfg = config["vision_config"]
     heads = cfg["num_attention_heads"]
     dim = cfg["hidden_size"] // heads
     h, w = grid[0] * 2, grid[1] * 2
-    table = tensors["vision_tower.patch_embedder.position_embedding_table.weight"]
+    table_raw = tensors["vision_tower.patch_embedder.position_embedding_table.weight"]
+    dev = torch.device(compute_device) if compute_device is not None else table_raw.device
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    target_dtype = torch.bfloat16 if dev.type == "cuda" else table_raw.dtype
+
+    def get_tensor(name):
+        t = tensors.get(name)
+        if t is None:
+            return None
+        if t.device != dev or t.dtype != target_dtype:
+            return t.to(device=dev, dtype=target_dtype)
+        return t
+
+    def get_weight(name):
+        key = name + ".weight"
+        info = quant_meta.get(key) if quant_meta else None
+        if info is None:
+            return get_tensor(key)
+        is_packed, scale_t, min_t = info
+        value = tensors[key]
+        if value.device != dev:
+            value = value.to(device=dev)
+        if is_packed:
+            value = torch.stack((value & 15, value >> 4), -1)
+        value = value.view(value.shape[0], -1, 32).float()
+        s = scale_t if scale_t.device == dev else scale_t.to(device=dev)
+        value.mul_(s.float().unsqueeze(-1))
+        if is_packed:
+            m = min_t if min_t.device == dev else min_t.to(device=dev)
+            value.add_(m.float().unsqueeze(-1))
+        return value.flatten(1).bfloat16().to(target_dtype)
+
+    table = get_tensor("vision_tower.patch_embedder.position_embedding_table.weight")
     pos, order, windows, cos, sin = positions(table, h, w, cfg["rope_parameters"]["rope_theta"], dim)
 
     def linear(x, name):
-        return F.linear(x, tensors[name + ".weight"], tensors.get(name + ".bias"))
+        return F.linear(x, get_weight(name), get_tensor(name + ".bias"))
 
     def norm(x, name):
-        return F.layer_norm(x, (x.size(-1),), tensors[name + ".weight"],
-                            tensors[name + ".bias"], cfg["layer_norm_eps"])
+        return F.layer_norm(x, (x.size(-1),), get_tensor(name + ".weight"),
+                            get_tensor(name + ".bias"), cfg["layer_norm_eps"])
 
     def rotate(x):
         a, b = x.float().chunk(2, -1)
@@ -176,11 +233,18 @@ def encode(patches, grid, tensors, config):
 
 
 class Vision:
+    GPU_BF16_MIN = 3840000000 + (2304 << 20)
+    GPU_PACKED_MIN = 1200000000 + (1800 << 20)
+    GPU_STREAM_MIN = 1600 << 20
+    AUTO_ORDER = ("gpu", "gpu-packed", "gpu-stream", "cpu")
+
     def __init__(self, root, placement):
         self.root = root / "packed-int4"
         self.placement = placement
         self.device = None
+        self.mode = None
         self.tensors = None
+        self.meta = None
         self.cache = {}
         self.config = json.loads((self.root / "config.json").read_text())
         proc = json.loads((self.root / "processor_config.json").read_text())["image_processor"]
@@ -209,25 +273,65 @@ class Vision:
             expanded.extend([start] + [PATCH] * count + [end])
         return expanded, images
 
-    def _run(self, images, device):
+    def _run(self, images, mode):
         import torch
-        if self.tensors is None:
-            self.tensors = weights(self.root, device)
-            self.device = device
+        if self.tensors is None or self.mode != mode:
+            if mode == "gpu":
+                self.tensors, self.meta = weights(self.root, "cuda"), None
+                self.device = "cuda"
+            elif mode == "gpu-packed":
+                self.tensors, self.meta = packed_weights(self.root, "cuda")
+                self.device = "cuda"
+            elif mode == "gpu-stream":
+                self.tensors, self.meta = packed_weights(self.root, "cpu")
+                self.device = "cuda"
+            elif mode == "cpu":
+                self.tensors, self.meta = weights(self.root, "cpu"), None
+                self.device = "cpu"
+            else:
+                raise ValueError(f"unsupported vision mode: {mode}")
+            self.mode = mode
         used = {}
         rows = []
         hits = 0
+        compute_device = "cuda" if self.device == "cuda" else None
         for key, image, grid in images:
             data = used.get(key) or self.cache.get(key)
             if data is None:
-                x = encode(patchify(image, grid), grid, self.tensors, self.config)
+                x = encode(patchify(image, grid), grid, self.tensors, self.config,
+                           compute_device=compute_device, quant_meta=self.meta)
                 data = x.bfloat16().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+                del x
             else:
                 hits += 1
             used[key] = data
             rows.append(data)
         self.cache = used
         return b"".join(rows), hits
+
+    def _candidates(self, torch):
+        if self.mode is not None:
+            return (self.mode,) if self.placement != "auto" else self.AUTO_ORDER[self.AUTO_ORDER.index(self.mode):]
+        if self.placement == "cpu":
+            return ("cpu",)
+        if not torch.cuda.is_available():
+            if self.placement != "auto":
+                raise RuntimeError(f"GPU vision ({self.placement}) requested but CUDA is unavailable")
+            return ("cpu",)
+        if self.placement != "auto":
+            return (self.placement,)
+        # Check *after* target, draft, KV and the CUDA context are live.
+        try:
+            free = torch.cuda.mem_get_info()[0]
+        except torch.cuda.OutOfMemoryError:
+            free = 0
+        if free >= self.GPU_BF16_MIN:
+            return self.AUTO_ORDER
+        if free >= self.GPU_PACKED_MIN:
+            return self.AUTO_ORDER[1:]
+        if free >= self.GPU_STREAM_MIN:
+            return self.AUTO_ORDER[2:]
+        return ("cpu",)
 
     def features(self, images):
         started = time.perf_counter()
@@ -238,34 +342,33 @@ class Vision:
         except (ImportError, OSError) as exc:
             raise RuntimeError("image inputs need matching torch, torchvision >= 0.27 and safetensors") from exc
         with torch.inference_mode():
-            device = self.device
-            if device is None:
-                device = "cpu"
-                if self.placement != "cpu" and torch.cuda.is_available():
-                    # Check *after* target, draft, KV and the CUDA context are live.
-                    # BF16 weights plus room for the largest image, graphs and transfer.
-                    try:
-                        free = torch.cuda.mem_get_info()[0]
-                    except torch.cuda.OutOfMemoryError:
-                        free = 0
-                    if self.placement == "gpu" or free >= 3840000000 + (2304 << 20):
-                        device = "cuda"
-                if device == "cpu" and self.placement == "gpu":
-                    raise RuntimeError("GPU vision requested but CUDA is unavailable")
-            try:
-                data, hits = self._run(images, device)
-            except torch.cuda.OutOfMemoryError:
-                if device != "cuda" or self.placement != "auto":
-                    raise RuntimeError("insufficient GPU memory for vision; try --vision-device cpu") from None
-                self.tensors = self.device = None
-                self.cache.clear()
-            if self.device is None:
-                # Outside the except block: release the traceback's live CUDA tensors.
-                torch.cuda.empty_cache()
-                print("Vision: retrying on CPU with the same patch budget", file=sys.stderr)
-                data, hits = self._run(images, "cpu")
+            candidates = self._candidates(torch)
+            data = hits = None
+            for idx, mode in enumerate(candidates):
+                failed = False
+                fatal_oom = False
+                try:
+                    data, hits = self._run(images, mode)
+                except torch.cuda.OutOfMemoryError:
+                    failed = True
+                    fatal_oom = self.placement != "auto" or idx == len(candidates) - 1
+                    self.tensors = self.meta = self.mode = self.device = None
+                    self.cache.clear()
+                if failed:
+                    # Outside the except block: release the traceback's live CUDA tensors.
+                    torch.cuda.empty_cache()
+                    if fatal_oom:
+                        hint = "cpu" if mode == "gpu-stream" else "gpu-stream or cpu"
+                        raise RuntimeError(
+                            f"insufficient GPU memory for vision ({mode}); try --vision-device {hint}"
+                        )
+                    next_mode = candidates[idx + 1]
+                    print(f"Vision: OOM in {mode}, retrying with {next_mode}", file=sys.stderr)
+                    continue
+                break
             if self.device == "cuda":
                 torch.cuda.empty_cache()
         return data, dict(vision_device="gpu" if self.device == "cuda" else "cpu",
+                          vision_mode=self.mode,
                           vision_ms=(time.perf_counter() - started) * 1000,
                           image_tokens=len(data) // (6656 * 2), cached_images=hits)

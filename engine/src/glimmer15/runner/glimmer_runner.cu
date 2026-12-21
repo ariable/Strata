@@ -337,12 +337,19 @@ struct Rank: t::Linear {
         require(!sim||(n==1&&(sim==2||sim==4)&&(sim_attn==2||sim_attn==sim)),"invalid simulated topology");
         if(sim)partial_rows=mem.alloc<float>(sim*16*H);
         int ar=id%na,q=4096/na,kv=na==1?256:128,ff=I/n;
-        if(batch>128&&capacity<=32768){
-            w.decoded_k=mem.alloc<B>(size_t(capacity)*kv);
-            w.decoded_v=mem.alloc<B>(size_t(capacity)*kv);
+        if(batch>128){
+            w.decoded_cap=(capacity<=32768)?capacity:4096;
+            w.decoded_k=mem.alloc<B>(size_t(w.decoded_cap)*kv);
+            w.decoded_v=mem.alloc<B>(size_t(w.decoded_cap)*kv);
         }
         cfg.heads=32/na;cfg.ffn=ff;cfg.phase=(id*ff)%256;
         allocation=cfg.bucket=capacity;cfg.chunk=env("GLIMMER_CHUNK",256);
+        bool strict_fp32=getenv("GLIMMER_STRICT_FP32")!=nullptr;
+        cfg.prefill_chunk=(capacity>32768&&!strict_fp32)
+                          ?std::max(cfg.chunk,env("GLIMMER_PP_CHUNK",4096))
+                          :cfg.chunk;
+        require(cfg.prefill_chunk>=cfg.chunk&&cfg.prefill_chunk%128==0&&cfg.prefill_chunk<=8192,
+                "prefill attention chunk");
         embedding=mem.weight(wt.matrices().at("model.language_model.embed_tokens"));
         head=mem.weight(wt.matrices().at("lm_head"),{id*(V/n),V/n,0,H});
         cfg.final=mem.tensor(wt,"model.language_model.norm.weight");
@@ -387,8 +394,20 @@ struct Rank: t::Linear {
         CU(cudaMemset(hits,0,sizeof(*hits)*16));CU(cudaMemset(w.z.amax,0,64));
         init_draft(dr);
         require(cfg.chunk==128||cfg.chunk==256||cfg.chunk==512||cfg.chunk==1024,"attention chunk");
-        int splits=(std::max(capacity,t::ring+cfg.chunk)+cfg.chunk-1)/cfg.chunk;
-        size_t partials=size_t(batch)*cfg.heads*splits;
+        int decode_splits=(std::max(capacity,t::ring+cfg.chunk)+cfg.chunk-1)/cfg.chunk;
+        int local_splits=(t::ring-1+cfg.chunk-1+cfg.chunk-1)/cfg.chunk;
+        int prefill_splits=(capacity+cfg.prefill_chunk-1)/cfg.prefill_chunk;
+        size_t partials;
+        if(capacity<=32768||strict_fp32){
+            partials=size_t(batch)*cfg.heads*decode_splits;
+        }else{
+            int max_pp_rows=std::min(batch,128);
+            size_t need_dec=size_t(std::min(batch,16))*cfg.heads*decode_splits;
+            size_t need_gpp=size_t(max_pp_rows)*cfg.heads*prefill_splits;
+            size_t need_lpp=size_t(max_pp_rows)*cfg.heads*local_splits;
+            size_t need_stream=(batch>128)?size_t(batch)*cfg.heads*2:0;
+            partials=std::max({need_dec,need_gpp,need_lpp,need_stream});
+        }
         if(capacity>32768){
             // Check each rank after packing, before allocating the large
             // split workspace. Leave room for graph instantiation.
@@ -724,7 +743,7 @@ struct Case {
         for(char& c:text)if(c=='['||c==']'||c==',')c=' ';
         std::istringstream ss(text);int v;
         while(ss>>v){require(v>=0&&v<V,"invalid ID");ids.push_back(v);}
-        require(ss.eof()&&!ids.empty()&&ids.size()+tokens+16<=131072,"invalid ID array");
+        require(ss.eof()&&!ids.empty()&&ids.size()+tokens+16<=524288,"invalid ID array");
     }
 };
 struct Session {
@@ -905,8 +924,10 @@ struct Session {
         if(mesh.nr>1)cerr<<"captured; prefill "<<chunks<<" full chunks + "<<last<<" rows\n";
         // All supported widths divide the draft window. Copy each
         // complete window before the next chunk can wrap over it.
+        bool save_history=resident&&!env("GLIMMER_NO_HISTORY",0);
         int saved=cached;
         auto snapshot=[&](int end){
+            if(!save_history)return;
             // Synchronize all ranks before any blocking host copy.
             sync();
             each([&](Rank& r){r.transfer(saved,end,false);});
@@ -916,7 +937,7 @@ struct Session {
             each([&](Rank& r){CU((i<early?r.early:i<chunks?r.pre:r.tail)->replay(r.stream));});
             capture_taps();
             int end=cached+std::min(i+1,chunks)*batch+std::max(0,i+1-chunks)*16;
-            if(resident&&end-saved==d::W)snapshot(end);
+            if(save_history&&end-saved==d::W)snapshot(end);
             if(i==0||i%8==7){sync();if(!i)mesh.verify();}
         }
         sync();
@@ -935,9 +956,14 @@ struct Session {
         capture_taps();
         if(mesh.nr>1)cerr<<"prefill complete\n";
         if(resident){
-            snapshot(p);
-            previous=test.ids;
-            previous_image=std::move(options->image);
+            if(save_history){
+                snapshot(p);
+                previous=test.ids;
+                previous_image=std::move(options->image);
+            }else{
+                previous.clear();
+                previous_image.clear();
+            }
         }
         int first=ranks[0]->anchor();
         each([&](Rank& r){require(r.anchor()==first,"TP anchor disagreement");});
@@ -1081,9 +1107,9 @@ int main(int argc,char** argv){
         vector<Case> tests;int cap=32;
         if(serve){
             require(devices==1||devices==2||devices==4,"invalid device count");
-            require(capacity>=32&&capacity<=65536,
-                    "capacity must be in [32,65536]; TP1 default global KV uses 4160 bytes/token "
-                    "plus 8519680 bytes per 256-token attention split (512 prefill rows)");
+            require(capacity>=32&&capacity<=524288,
+                    "capacity must be in [32,524288]; TP1 default global KV uses 4160 bytes/token "
+                    "plus decoupled split workspace (set GLIMMER_PP_CHUNK / GLIMMER_CHUNK to tune)");
             require(!getenv("GLIMMER_TEACHER")&&!getenv("GLIMMER_AUDIT")&&!getenv("GLIMMER_PP_SAVE")
                     &&!env("GLIMMER_REPLAY_ACCEPTANCE",0),"disable diagnostics for stdio");
             if(devices>1)setenv("GLIMMER_DRAFT_TP","2",0);

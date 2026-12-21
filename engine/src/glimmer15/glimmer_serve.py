@@ -2,6 +2,7 @@
 """Chat with the packed INT4 target, image encoder and DFlash-2 assistant."""
 import argparse
 import json
+import os
 import re
 import signal
 import subprocess
@@ -212,29 +213,47 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(30)
 
+    def send_cors_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        req_headers = self.headers.get("Access-Control-Request-Headers")
+        self.send_header("Access-Control-Allow-Headers",
+                         req_headers if req_headers else "*, Authorization, Content-Type")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Access-Control-Max-Age", "86400")
+
     def reply(self, status, body):
         data = json.dumps(body, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        self.send_cors_headers()
         self.end_headers()
         self.wfile.write(data)
 
     def error(self, status, message):
         self.reply(status, {"error": {"message": message, "code": status}})
 
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
-        if self.path == "/health":
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
             ok = self.server.runner.proc.poll() is None
             self.reply(200 if ok else 503, {"status": "ok" if ok else "offline"})
-        elif self.path == "/v1/models":
+        elif path == "/v1/models":
             self.reply(200, dict(object="list", data=[
                 dict(id=MODEL, object="model", created=0, owned_by="local")]))
         else:
             self.error(404, "unknown endpoint")
 
     def do_POST(self):
-        if self.path != "/v1/chat/completions":
+        path = self.path.split("?", 1)[0]
+        if path != "/v1/chat/completions":
             return self.error(404, "unknown endpoint")
         started = False
 
@@ -246,6 +265,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
+                self.send_cors_headers()
                 self.end_headers()
             data = json.dumps(value) if value is not None else "[DONE]"
             self.wfile.write(("data: " + data + "\n\n").encode())
@@ -298,12 +318,14 @@ def chat(runner, prompt):
 
 
 def main():
+    local_runner = Path(__file__).resolve().parent / "glimmer_runner"
+    default_runner = local_runner if local_runner.exists() else Path("build/glimmer_runner")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("chat", "serve"))
     parser.add_argument("--model-dir", required=True, type=Path)
-    parser.add_argument("--runner", type=Path, default=Path("build/glimmer_runner"))
+    parser.add_argument("--runner", type=Path, default=default_runner)
     parser.add_argument("--gpus", type=int, choices=(1, 2, 4), default=1)
-    parser.add_argument("--vision-device", choices=("auto", "gpu", "cpu"), default="auto")
+    parser.add_argument("--vision-device", choices=("auto", "gpu", "gpu-packed", "gpu-stream", "cpu"), default="auto")
     parser.add_argument("--capacity", "--max-context", type=int, default=12288)
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--reasoning-effort", choices=EFFORTS, default="low")
@@ -311,8 +333,8 @@ def main():
     parser.add_argument("--cvec-scale", type=float)
     parser.add_argument("--cvec-layers")
     parser.add_argument("--prompt")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=18000)
+    parser.add_argument("--host", default=os.environ.get("HOST") or "127.0.0.1")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT") or "18000"))
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     runner = Runner(args)

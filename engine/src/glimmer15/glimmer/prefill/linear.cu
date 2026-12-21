@@ -1,5 +1,6 @@
 #include "linear.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <array>
 #include <stdexcept>
@@ -58,6 +59,7 @@ struct Work {
     int split,m;
     bool quarters,single;
     Weight v{},gate{};
+    B* direct[4]={};
 };
 D void store(const Work& p,int row,int n,float x) {
     int z=row*p.w.l.n+n;
@@ -270,6 +272,112 @@ __global__ void gemm(Work p){
         }
 }
 
+template<int R,int N,bool Pair,bool Quad=false,int Stages=4>
+__global__ __launch_bounds__(R*N/32) void gemm_fast(Work p){
+    static_assert(Stages>=4,"gemm_fast cp.async pipeline requires Stages >= 4");
+    __shared__ Stage<R,N,true> s[Stages];
+    int lane=threadIdx.x%32,r=lane/4,t=lane%4,warp=threadIdx.x/32;
+    int mblock=blockIdx.x,nblock=blockIdx.z;
+    const uint8_t* w_codes=p.w.codes;
+    const Params* w_meta=p.w.meta;
+    int w_n=p.w.l.n;
+    B* out_y=p.y;
+    if constexpr(Quad){
+        int q=p.w.l.n/N,kt=p.u.l.n/N;
+        if(nblock>=q+2*kt){
+            nblock-=q+2*kt;
+            w_codes=p.gate.codes;w_meta=p.gate.meta;w_n=p.gate.l.n;out_y=p.direct[3];
+        }else if(nblock>=q+kt){
+            nblock-=q+kt;
+            w_codes=p.v.codes;w_meta=p.v.meta;w_n=p.v.l.n;out_y=p.direct[2];
+        }else if(nblock>=q){
+            nblock-=q;
+            w_codes=p.u.codes;w_meta=p.u.meta;w_n=p.u.l.n;out_y=p.direct[1];
+        }else{
+            out_y=p.direct[0];
+        }
+    }
+    int base=nblock*(Pair?N/16:N/8),wr=(warp/(N/32))*32,wn=(warp%(N/32))*4;
+    int m0=mblock*R+wr+r;
+    int k=p.w.l.k,G=k/256,total_steps=G*4;
+    auto load_stage=[&](Stage<R,N,true>& st,int pos){
+        constexpr int nt=R*N/32;
+        int tid=threadIdx.x;
+        #pragma unroll
+        for(int i=tid;i<4*R;i+=nt){
+            int row=i/4,v=i%4;
+            int idx=(mblock*R+row)*k+pos;
+            cp(&st.a[0][0]+4*sw(row,v),p.a.a+idx+16*v);
+        }
+        #pragma unroll
+        for(int i=tid;i<N/8*16;i+=nt){
+            int tile=i/16,col=nblock*(Pair?N/16:N/8)+(Pair?tile/2:tile);
+            const uint8_t* codes=(Pair&&(tile%2))?p.u.codes:w_codes;
+            cp(st.b[tile]+4*(i%16),codes+size_t(col)*k*4+pos*4+16*(i%16));
+        }
+    };
+    float acc[2][4][4]={};
+    #pragma unroll
+    for(int j=0;j<2;j++){
+        if(j<total_steps)load_stage(s[j],j*64);
+        asm volatile("cp.async.commit_group;":::"memory");
+    }
+    #pragma unroll 1
+    for(int g=0;g<G;g++){
+        int z[2][4][4]={};
+        #pragma unroll
+        for(int step=0;step<4;step++){
+            int iter=g*4+step;
+            int next_iter=iter+2;
+            if(next_iter<total_steps)
+                load_stage(s[next_iter%Stages],next_iter*64);
+            asm volatile("cp.async.commit_group; cp.async.wait_group 2;":::"memory");
+            __syncthreads();
+            auto& buf=s[iter%Stages];
+            #pragma unroll
+            for(int b=0;b<2;b++){
+                auto a=load(&buf.a[0][0]+4*sw(wr+lane%16,2*b+lane/16));
+                auto c=load(&buf.a[0][0]+4*sw(wr+16+lane%16,2*b+lane/16));
+                #pragma unroll
+                for(int j=0;j<4;j++){
+                    U q=buf.b[wn+j][b*32+lane];
+                    mma(z[0][j],a,q);
+                    mma(z[1][j],c,q);
+                }
+            }
+        }
+        #pragma unroll
+        for(int j=0;j<4;j++){
+            int n=base+(Pair?(wn+j)/2:wn+j);
+            const Params* src=((Pair&&(j&1))?p.u.meta:w_meta)+(n*G+g)*8+2*t;
+            float2 a=affine(src[0]),b=affine(src[1]);
+            #pragma unroll
+            for(int h=0;h<2;h++){
+                #pragma unroll
+                for(int i=0;i<4;i++){
+                    int row=m0+16*h+8*(i/2);
+                    float sum=float(p.a.sums[row*G+g]);
+                    float2 par=i%2?b:a;
+                    acc[h][j][i]=fmaf(fmaf(sum,par.y,float(z[h][j][i])),par.x,acc[h][j][i]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for(int h=0;h<2;h++)
+        #pragma unroll
+        for(int i=0;i<4;i++){
+            int row=m0+16*h+8*(i/2);
+            float scale=float(p.a.scale[row]);
+            #pragma unroll
+            for(int j=0;j<4;j+=Pair?2:1){
+                int col=(base+(Pair?(wn+j)/2:wn+j))*8+2*t+i%2;
+                float v=acc[h][j][i]*scale;
+                if constexpr(Pair)store(p,row,col,silu(v,acc[h][j+1][i]*scale,p.single));
+                else out_y[row*w_n+col]=B(v);
+            }
+        }
+}
 cudaError_t blocks(const Job& j,void* scratch,size_t bytes,cudaStream_t st){
     for(int r=0;r<j.m;r+=128){
         Job b=j;b.m=128;
@@ -408,6 +516,36 @@ cudaError_t Linear::run(const Job& j,void* scratch,size_t bytes,cudaStream_t st,
     Method method=draft?Method::Exact:impl->method;
     if(method==Method::Blocks||(j.count>1&&!j.direct[0]&&(!j.swiglu||!j.a.a||j.split!=1))||
        (j.a.a&&j.split>1&&!j.compact))return blocks(j,scratch,bytes,st);
+    static const int pp_fast=std::getenv("GLIMMER_PP_FAST")?std::atoi(std::getenv("GLIMMER_PP_FAST")):2;
+    static const bool strict_fp32=std::getenv("GLIMMER_STRICT_FP32")!=nullptr;
+    if(method==Method::Exact&&!draft&&j.head==Head::none&&j.a.a!=nullptr&&j.w[0].l.phase==0&&
+       j.w[0].l.k>0&&(j.w[0].l.k%256==0)&&j.out==nullptr&&pp_fast!=0&&!strict_fp32&&(j.m%128==0)){
+        bool quad_ok=!j.swiglu&&j.count==4&&j.direct[0]&&j.direct[1]&&j.direct[2]&&j.direct[3]&&
+                     j.w[0].l.n%128==0&&j.w[1].l.n%128==0&&j.w[2].l.n==j.w[1].l.n&&
+                     j.w[3].l.n==j.w[0].l.n&&j.w[1].l.k==j.w[0].l.k&&
+                     j.w[2].l.k==j.w[0].l.k&&j.w[3].l.k==j.w[0].l.k&&
+                     j.w[1].l.phase==0&&j.w[2].l.phase==0&&j.w[3].l.phase==0;
+        bool pair_ok=j.swiglu&&j.count==2&&j.w[0].l.n%64==0&&j.w[1].l.n==j.w[0].l.n&&
+                     j.w[1].l.k==j.w[0].l.k&&j.w[1].l.phase==0&&j.rounded!=nullptr;
+        bool single_ok=!j.swiglu&&j.count==1&&!j.direct[0]&&j.w[0].l.n%128==0&&j.rounded!=nullptr;
+        if(quad_ok||pair_ok||single_ok){
+            Work p{j.w[0],j.w[1],nullptr,j.a,j.rounded,nullptr,nullptr,nullptr,1,j.m,false,j.single_silu,
+                   j.w[2],j.w[3],{j.direct[0],j.direct[1],j.direct[2],j.direct[3]}};
+            int grid_n=quad_ok?2*(j.w[0].l.n+j.w[1].l.n)/128:pair_ok?j.w[0].l.n/64:j.w[0].l.n/128;
+            if(pp_fast==2){
+                dim3 grid(j.m/128,1,grid_n);
+                if(quad_ok)gemm_fast<128,128,false,true,4><<<grid,512,0,st>>>(p);
+                else if(pair_ok)gemm_fast<128,128,true,false,4><<<grid,512,0,st>>>(p);
+                else gemm_fast<128,128,false,false,4><<<grid,512,0,st>>>(p);
+            }else{
+                dim3 grid(j.m/64,1,grid_n);
+                if(quad_ok)gemm_fast<64,128,false,true,4><<<grid,256,0,st>>>(p);
+                else if(pair_ok)gemm_fast<64,128,true,false,4><<<grid,256,0,st>>>(p);
+                else gemm_fast<64,128,false,false,4><<<grid,256,0,st>>>(p);
+            }
+            return cudaGetLastError();
+        }
+    }
     if(j.quarters&&j.w[0].l.k>=9984)
         halves<<<j.m,128,0,st>>>(j.a,j.w[0].l.k,j.half_sums);
     if(method==Method::Exact&&j.count==4&&j.direct[0]&&j.a.a&&j.split==4&&impl->tile!=128){

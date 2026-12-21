@@ -7,6 +7,7 @@ constexpr int hidden=6656;
 struct Gains { const B *input,*post_attn,*pre_ffn,*post_ffn; };
 struct Config {
     int heads,ffn,phase,bucket,chunk; // local heads, local I, K0%256, capacity, split
+    int prefill_chunk=0; // 0 means use chunk; wider split step for global prefill fallback
     Gains layers[52];
     const B *final;
     const float* directions=nullptr;
@@ -22,7 +23,8 @@ struct State {
 // Allocate max(16, prefill width) rows for all arrays, including each tap.
 struct Workspace {
     State *state;
-    B *decoded_k=nullptr,*decoded_v=nullptr; // one-layer global KV staging
+    B *decoded_k=nullptr,*decoded_v=nullptr; // global KV staging (full <=32K, 4K window >32K)
+    int decoded_cap=0;
     int *cursor=nullptr; // committed position + local 128-row slice in wide prefill
     void *keys[52],*values[52]; // per-layer Cache storage
     B *res,*branch; // [16,H]
@@ -31,7 +33,7 @@ struct Workspace {
     B *g,*up; // [16,ffn]
     B *taps; // [5,16,H], committed prefix of accepted rows valid until next shadow
     Quant z; // max width as for x, 16 FP32 maxima and FP16 scales
-    Partial *partial; // 16*heads*max(splits(local),splits(global))
+    Partial *partial; // max(16*heads*decode_splits, min(batch,128)*heads*max(prefill_splits,local_splits)) when capacity>32768
 };
 enum class Op { qkvg,o,gate_up,down,head };
 // Adapter enqueues only. Input x,z are compact [rows,width]. Write BF16 Q,K,V,

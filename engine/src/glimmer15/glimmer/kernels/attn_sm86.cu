@@ -319,7 +319,7 @@ void run(Cache c,int m,int chunk,const B *q,Partial *p,cudaStream_t stream) {
 }
 void attention(Cache c,int m,int chunk,const B *q,const B *gate,B *out,
                Partial *p,Quant z,cudaStream_t stream) {
-    if(m<1 || m>128 || (chunk!=128 && chunk!=256 && chunk!=512 && chunk!=1024)
+    if(m<1 || m>128 || chunk<128 || (chunk%128)!=0 || chunk>8192
        || (c.heads!=8 && c.heads!=16 && c.heads!=32))
         throw std::invalid_argument("attention geometry");
     static const bool grouped=std::getenv("GLIMMER_LEGACY_ATTENTION")!=nullptr;
@@ -329,6 +329,10 @@ void attention(Cache c,int m,int chunk,const B *q,const B *gate,B *out,
     static const int override_gqa=getenv("GLIMMER_GQA")?atoi(getenv("GLIMMER_GQA")):0;
     const int pack=override_gqa?override_gqa:(c.global?4:2);
     static const bool ordered=std::getenv("GLIMMER_STRICT_FP32")!=nullptr;
+    if(ordered && chunk>1024)
+        throw std::invalid_argument("ordered attention requires chunk <= 1024");
+    if(ordered && splits(c,chunk)>1024)
+        throw std::invalid_argument("ordered attention requires splits <= 1024");
     // One resident 87 KiB CTA per SM. Once there are more than 82
     // populated tiles, GQA sharing wins back throughput.
     static const int slab=getenv("GLIMMER_SLAB")?atoi(getenv("GLIMMER_SLAB")):-1;
